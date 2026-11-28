@@ -1695,7 +1695,7 @@ dependencies = [
 [[package]]
 name = "craft-share"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/craft-libs?rev=0434267cbc03705d1a4a22986bfc533ae92b812b#0434267cbc03705d1a4a22986bfc533ae92b812b"
+source = "git+https://github.com/miqbalf/craft-libs?rev=3e44705e862d2b26bb74dd4d44e492c89fc4bffe#3e44705e862d2b26bb74dd4d44e492c89fc4bffe"
 dependencies = [
  "serde",
 ]
@@ -1753,7 +1753,7 @@ dependencies = [
 [[package]]
 name = "craft-update"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/craft-libs?rev=adbb69f094e001aa53dbf78e8c0036b9c291d013#adbb69f094e001aa53dbf78e8c0036b9c291d013"
+source = "git+https://github.com/miqbalf/craft-libs?rev=3e44705e862d2b26bb74dd4d44e492c89fc4bffe#3e44705e862d2b26bb74dd4d44e492c89fc4bffe"
 dependencies = [
  "chrono",
  "dunce",
@@ -1791,7 +1791,7 @@ dependencies = [
 [[package]]
 name = "craft-web-host"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/craft-libs?rev=0434267cbc03705d1a4a22986bfc533ae92b812b#0434267cbc03705d1a4a22986bfc533ae92b812b"
+source = "git+https://github.com/miqbalf/craft-libs?rev=3e44705e862d2b26bb74dd4d44e492c89fc4bffe#3e44705e862d2b26bb74dd4d44e492c89fc4bffe"
 dependencies = [
  "serde_json",
  "wasm-bindgen",

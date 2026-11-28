@@ -13,9 +13,9 @@ repository = "https://github.com/storytold/pdfcraft"
 
 [workspace.dependencies]
 # Where Share goes (Nextcloud web host, Nextcloud desktop client, or "No Nextcloud connected"), and
-# the host contract the web build speaks: the miqbalf craft-libs fork's feat/share-hook until merged
-# upstream. craft-share depends on std and serde only, so it adds no second copy of a craft-* crate.
-craft-share = { git = "https://github.com/miqbalf/craft-libs", version = "0.1.0", rev = "0434267cbc03705d1a4a22986bfc533ae92b812b" }
+# the host contract the web build speaks: the miqbalf craft-libs fork's main 3e44705e (it holds
+# feat/share-hook and feat/save-as) until merged upstream. craft-share depends on std and serde only, so it adds no second copy of a craft-* crate.
+craft-share = { git = "https://github.com/miqbalf/craft-libs", version = "0.1.0", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe" }
 craft-markdown = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "fbb3f47f7ae712192586984af11ca8f6c0f64d33" }
 # Small, revision-bound UI drafts; the existing engine remains the owner of PDF edits/history.
 edit-session = { path = "vendor/edit-session", version = "=0.1.0-alpha.2" }
@@ -38,9 +38,10 @@ craft-zip = { git = "https://github.com/storytold/craft-libs", version = "0.1.0"
 # Whether a path stored in a document may be opened (GoToR link targets).
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "e2dc681a3" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-# udinCraft: craft-update comes from the miqbalf fork (main, adbb69f0), whose `fork` rules
-# install this fork's unsigned builds from its udincraft-v* releases; the others stay as they were.
-craft-update = { git = "https://github.com/miqbalf/craft-libs", version = "=0.1.0", rev = "adbb69f094e001aa53dbf78e8c0036b9c291d013", features = ["egui"] }
+# udinCraft: craft-update comes from the miqbalf fork (main, 3e44705e), whose `fork` rules
+# install this fork's unsigned builds from its udincraft-v* releases; the others stay as they were
+# (their storytold revisions are not in that main, or move together with ones that are not).
+craft-update = { git = "https://github.com/miqbalf/craft-libs", version = "=0.1.0", rev = "3e44705e862d2b26bb74dd4d44e492c89fc4bffe", features = ["egui"] }
 craft-pdf = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0", features = ["cos", "crypt", "filters", "fonts"] }
 # The writers the Word and RTF exports map onto (storytold/craft-libs#793). craft-rtf, craft-wordmodel and
 # craft-docx move together: craft_rtf::doc::export takes its own revision's Document.
