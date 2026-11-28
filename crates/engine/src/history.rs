@@ -16,9 +16,11 @@ pub(crate) struct Keys {
     pub(crate) reopen: Option<String>,
 }
 
-/// What an edit can change, and so what the view data must be rebuilt from.
+/// What an edit can change, and so what the view data must be rebuilt from. The live layer reads
+/// it from [`Edited::scope`](crate::Edited::scope).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scope {
+#[non_exhaustive]
+pub enum Scope {
     /// Anything: re-inspect the whole document.
     Full,
     /// Document-information entries; page content and appearances are unchanged.

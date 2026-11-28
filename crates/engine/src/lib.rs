@@ -163,7 +163,7 @@ use document::{carry_verdict_marks, display_bytes, info_fields, recovered_render
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
 pub use error::{EditError, SourceProblem};
 pub use fill_sign::{displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
-pub use history::Label;
+pub use history::{Label, Scope};
 use layers::{apply_layer_state, print_layer_states, print_preview_layers, set_default_layer_state, use_layer_choices};
 pub use open::{OpenContext, PreparedDocument};
 pub use page_filter::{PageOrientation, PageParity, filter_pages};
@@ -173,6 +173,9 @@ use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
 pub use rename::{RenameError, new_file_name, rename_target};
 pub use session::Session;
+pub use session::live::{
+    EditObserver, Edited, LiveClass, LiveRefusal, LiveUndoHook, OrderedPages, OrderedRun, Remap, RemoteEditor, RemoteScope, live_scope,
+};
 pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, source_page_count};
 use sources::{open_source, open_source_with};
 #[cfg(test)]

@@ -122,22 +122,39 @@ fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restor
     }
 }
 
+/// What [`Session::apply_reporting`] gives back: what a text preparation did, and the edit kept
+/// as an undo step with its scope (none when nothing changed).
+pub(super) type Applied = (Option<pdfcraft_edit::text::forms::Preparation>, Option<(Edit, Scope)>);
+
 impl Session {
     /// Apply an edit. On success the previous state is undoable and the view data is refreshed.
     pub fn apply(&mut self, id: DocId, edit: Edit) -> Result<(), EditError> {
-        self.apply_reporting(id, edit).map(|_| ())
+        self.apply_observed(id, edit).map(|_| ())
+    }
+
+    /// [`Self::apply_reporting`], then what follows a kept local edit: the document's edit
+    /// observer hears of it, and a live undo hook keeps the snapshot history empty.
+    fn apply_observed(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+        let (prepared, ran) = self.apply_reporting(id, edit)?;
+        if let Some((edit, scope)) = ran {
+            self.live_edited(id, &edit, scope);
+            self.live_forget_history(id);
+        }
+        Ok(prepared)
     }
 
     /// Edit a PDF ▸ Edit text: make the grouped text on `page` (0-based) editable, as one undoable
     /// [`Edit::PrepareText`], and say what it prepared, which fonts' maps it repaired and which
     /// groups it left as they were (and why). The counts are this edit's own, not a preview's.
     pub fn prepare_text(&mut self, id: DocId, page: usize) -> Result<pdfcraft_edit::text::forms::Preparation, EditError> {
-        self.apply_reporting(id, Edit::PrepareText { page })?
+        self.apply_observed(id, Edit::PrepareText { page })?
             .ok_or_else(|| EditError::Invalid("preparing grouped text gave no result; the document was not changed".into()))
     }
 
-    /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits).
-    fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+    /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits),
+    /// and, when the edit was kept as an undo step, the edit that ran and its scope (the state
+    /// before it is then the last undo snapshot). The edit observer is not called here.
+    pub(super) fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Applied, EditError> {
         let now = self.now();
         let fixed = self.fixed_time;
         let today = self.today();
@@ -174,11 +191,11 @@ impl Session {
             check_permission(&edit, &p)?;
         }
         let Some(edit) = prepare_ocr_text_edit(editor, &doc.info, edit) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         // Nothing to bake: leave undo history and the dirty flag alone.
         if matches!(&edit, Edit::FlattenFillSign) && !pdfcraft_annot::has_visible_fill_sign(&editor.cos) {
-            return Ok(None);
+            return Ok((None, None));
         }
         let mut next = editor.cos.clone();
         if !js_off && uses_scripts(&edit) {
@@ -199,7 +216,7 @@ impl Session {
         // a batch keeps the other edits it holds.
         if cx.xfa_unchanged && matches!(edit, Edit::XfaEvent { .. }) {
             take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
-            return Ok(None);
+            return Ok((None, None));
         }
         // Redaction removed what its own interpreter places under the marks. The marks were drawn
         // over the page as the renderer shows it, so the renderer has the last word: on every
@@ -389,11 +406,14 @@ impl Session {
             doc.js_output.append(js.output);
         }
         take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
-        Ok(cx.prepared)
+        Ok((cx.prepared, Some((edit, scope))))
     }
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
+        if let Some(taken) = self.live_undo(id, false) {
+            return taken;
+        }
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
@@ -431,6 +451,9 @@ impl Session {
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
+        if let Some(taken) = self.live_undo(id, true) {
+            return taken;
+        }
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
@@ -495,7 +518,7 @@ impl Session {
     /// keep the renderer; other scopes also replace it.
     /// Comment and form edits skip the full re-inspection (seconds on very large files): the
     /// comment list and field values are re-read from the object graph instead.
-    fn refresh_scoped(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+    pub(super) fn refresh_scoped(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
         if scope == Scope::Full || doc.info.encrypted != doc.editor.as_ref().is_some_and(|e| e.cos.output_handler().is_some()) {
             return Self::refresh(doc);
         }
@@ -629,7 +652,7 @@ impl Session {
     /// very large files) is skipped. `edit` selects which derived lists are re-read (`None`,
     /// from undo/redo, re-reads both: always correct, rarely paid). The cached display
     /// appearances are kept: content edits leave every annotation dictionary alone.
-    fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
+    pub(super) fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
         Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };

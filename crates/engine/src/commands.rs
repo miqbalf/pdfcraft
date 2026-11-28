@@ -476,8 +476,9 @@ pub fn is_enabled(spec: &CommandSpec, session: &Session, active: Option<DocId>) 
         Security => doc.is_some_and(|d| d.allows_security_change() || d.can_unlock()),
         ProtectedSecurity => doc.is_some_and(|d| (d.allows_security_change() || d.can_unlock()) && d.security_summary().is_some()),
         Unlock => doc.is_some_and(|d| d.can_unlock()),
-        Undo => doc.is_some_and(|d| d.can_undo().is_some()),
-        Redo => doc.is_some_and(|d| d.can_redo().is_some()),
+        // While live, Undo and Redo are the live layer's ([`Session::set_live_undo_hook`]).
+        Undo => doc.is_some_and(|d| d.can_undo().is_some()) || active.is_some_and(|id| session.live_undo_next(id, false).is_some()),
+        Redo => doc.is_some_and(|d| d.can_redo().is_some()) || active.is_some_and(|id| session.live_undo_next(id, true).is_some()),
     }
 }
 
@@ -486,8 +487,8 @@ pub fn is_enabled(spec: &CommandSpec, session: &Session, active: Option<DocId>) 
 pub fn current_edit<'a>(spec: &CommandSpec, session: &'a Session, active: Option<DocId>) -> Option<(&'static str, &'a crate::Label)> {
     let doc = active.and_then(|id| session.get(id))?;
     match spec.id {
-        "edit.undo" => doc.undo_label().map(|l| ("Undo {}", l)),
-        "edit.redo" => doc.redo_label().map(|l| ("Redo {}", l)),
+        "edit.undo" => session.live_undo_next(doc.id, false).or(doc.undo_label()).map(|l| ("Undo {}", l)),
+        "edit.redo" => session.live_undo_next(doc.id, true).or(doc.redo_label()).map(|l| ("Redo {}", l)),
         _ => None,
     }
 }

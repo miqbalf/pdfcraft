@@ -21,6 +21,7 @@ use crate::{
 
 mod editing;
 mod files;
+pub(crate) mod live;
 mod save;
 mod view;
 
@@ -54,4 +55,6 @@ pub struct Session {
     /// What the XFA scripts' time limits are multiplied by (`None`: 1); see
     /// [`Session::with_xfa_time_scale`].
     pub(crate) xfa_time_scale: Option<u32>,
+    /// The live co-editing hooks: edit observers and live undo hooks, by document.
+    pub(crate) live: live::Live,
 }
