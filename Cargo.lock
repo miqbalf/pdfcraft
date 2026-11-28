@@ -5009,6 +5009,7 @@ dependencies = [
  "pdfcraft-cos",
  "pdfcraft-engine",
  "pdfcraft-fonts",
+ "pdfcraft-forms",
  "pdfcraft-model",
  "pdfcraft-organize",
  "pdfcraft-platform",
@@ -5216,6 +5217,8 @@ dependencies = [
  "pdfcraft-fonts",
  "pdfcraft-model",
  "proptest",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

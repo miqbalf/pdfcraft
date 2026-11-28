@@ -32,6 +32,24 @@ pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, script
 /// which, as with [`set_value`], no value counts as filled (though each was written).
 pub fn set_values(doc: &mut Document, values: &[(String, FieldValue)]) -> Result<Vec<Result<(), FormError>>, FormError> {
     let mut scripts = NoScripts;
+    let (results, filled) = fill_batch(doc, values, &mut scripts, Write::Input);
+    if filled {
+        recalculate_with(doc, &mut scripts)?;
+    }
+    Ok(results)
+}
+
+/// Values another person already entered (live co-editing, PL1 §1): written as [`set_values`]
+/// writes them but with no Keystroke, Validate or Calculate step and no read-only refusal (a
+/// calculated field is often read-only, and its value arrives computed). Format scripts still
+/// run through `scripts`, so the field shows what it shows on the editing peer. No recalculation.
+pub(crate) fn set_remote_values(doc: &mut Document, values: &[(String, FieldValue)], scripts: &mut dyn Scripts) -> Vec<Result<(), FormError>> {
+    fill_batch(doc, values, scripts, Write::Remote).0
+}
+
+/// Fill `values` in order, reading the form once (and again only after a field is written
+/// twice). Returns each value's result and whether any was filled.
+fn fill_batch(doc: &mut Document, values: &[(String, FieldValue)], scripts: &mut dyn Scripts, mode: Write) -> (Vec<Result<(), FormError>>, bool) {
     let mut form = NamedFields::read(doc);
     // The field objects this batch wrote since the form was last read.
     let mut written = std::collections::HashSet::new();
@@ -49,15 +67,23 @@ pub fn set_values(doc: &mut Document, values: &[(String, FieldValue)]) -> Result
             written.clear();
         }
         let named = form.named(name);
-        let result = fill(doc, &form.all, named, name, value, &mut scripts);
+        let result = fill_mode(doc, &form.all, named, name, value, scripts, mode);
         written.extend(form.objs(name));
         filled |= result.is_ok();
         results.push(result);
     }
-    if filled {
-        recalculate_with(doc, &mut scripts)?;
-    }
-    Ok(results)
+    (results, filled)
+}
+
+/// Where a value comes from, which decides the checks and scripts it goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    /// The user's own input: Keystroke and Validate (AF and scripts), read-only refusals.
+    Input,
+    /// Reset form: AF checks, no scripts, appearances drawn later.
+    Reset,
+    /// Another peer's value (live): Format only, no input checks.
+    Remote,
 }
 
 /// The form's fields, with the positions of each fully qualified name in them (in field order).
@@ -89,6 +115,19 @@ impl NamedFields {
 /// Write `value` into the field `name`, without recalculating: `named` are the positions in
 /// `all` (the form as read before this write) of the fields with that name, in field order.
 fn fill(doc: &mut Document, all: &[Field], named: &[usize], name: &str, value: &FieldValue, scripts: &mut dyn Scripts) -> Result<(), FormError> {
+    fill_mode(doc, all, named, name, value, scripts, Write::Input)
+}
+
+/// [`fill`] for a value from `mode`.
+fn fill_mode(
+    doc: &mut Document,
+    all: &[Field],
+    named: &[usize],
+    name: &str,
+    value: &FieldValue,
+    scripts: &mut dyn Scripts,
+    mode: Write,
+) -> Result<(), FormError> {
     let mut same = named.iter().filter_map(|&i| all.get(i));
     let first = same.clone().next().ok_or_else(|| FormError::NoSuchField(name.into()))?;
     // Fields with the same fully qualified name are one field (ISO 32000-2 §12.7.4.2), so a radio
@@ -105,10 +144,10 @@ fn fill(doc: &mut Document, all: &[Field], named: &[usize], name: &str, value: &
     // The name is read-only when the first field of it is, whichever field draws the choice; and
     // a radio choice reaches every radio field of the name, so none of them may be read-only.
     let radio_locked = f.kind == FieldKind::Radio && named.iter().filter_map(|&i| all.get(i)).any(|t| t.kind == FieldKind::Radio && t.read_only());
-    if f.read_only() || first.read_only() || radio_locked {
+    if mode != Write::Remote && (f.read_only() || first.read_only() || radio_locked) {
         return Err(FormError::ReadOnly(name.into()));
     }
-    write_value(doc, f, value, scripts)?;
+    write_value_impl(doc, f, value, scripts, mode)?;
     author::form_fonts_as_objects(doc, all)?;
     // Fields with the same fully qualified name are one field (§12.7.3.1). Writers that repeat a
     // name as separate field dictionaries, instead of widgets under one parent, get the value
@@ -312,11 +351,13 @@ pub fn calculations_changed(before: &[Field], after: &[Field]) -> Vec<String> {
 }
 
 pub(crate) fn write_value(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut dyn Scripts) -> Result<(), FormError> {
-    write_value_impl(doc, f, value, scripts, false)
+    write_value_impl(doc, f, value, scripts, Write::Input)
 }
 
 /// Persist a value according to the field kind. A reset bypasses custom input validation and defers text and choice appearances.
-fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut dyn Scripts, resetting: bool) -> Result<(), FormError> {
+fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut dyn Scripts, mode: Write) -> Result<(), FormError> {
+    let resetting = mode == Write::Reset;
+    let remote = mode == Write::Remote;
     match (f.kind, value) {
         (FieldKind::Text, FieldValue::Text(t)) => {
             if let Some(max) = f.max_len
@@ -329,10 +370,13 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
             if let Some(why) = appearance::thai_refusal(doc, f, t) {
                 return invalid(format!("{:?} can't take this text: {why}", f.name));
             }
-            // Keystroke (on commit) and Validate, as Acrobat runs them before accepting a value.
-            let t = &f.actions.keystroke(&f.name, t).map_err(FormError::Format)?;
-            af::validate(&f.actions.validate, t).map_err(FormError::Invalid)?;
-            let (t, refresh_field) = if resetting { (t.clone(), false) } else { scripting::accept(doc, f, t, scripts)? };
+            // Keystroke (on commit) and Validate, as Acrobat runs them before accepting a value. A
+            // remote value passed them on the peer that entered it.
+            let t = &if remote { t.clone() } else { f.actions.keystroke(&f.name, t).map_err(FormError::Format)? };
+            if !remote {
+                af::validate(&f.actions.validate, t).map_err(FormError::Invalid)?;
+            }
+            let (t, refresh_field) = if resetting || remote { (t.clone(), false) } else { scripting::accept(doc, f, t, scripts)? };
             let shadow = t.is_empty() && crate::author::ancestor_sets(doc, f.obj, b"V");
             doc.update_dict(f.obj, |d| {
                 if t.is_empty() && !shadow {
@@ -350,13 +394,13 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
         }
         (FieldKind::CheckBox | FieldKind::Radio, FieldValue::Widget(i)) => {
             // A button can be read-only on its own (its own `/Ff`), though the field isn't.
-            if f.widgets.get(*i).is_some_and(|w| w.read_only) {
+            if !remote && f.widgets.get(*i).is_some_and(|w| w.read_only) {
                 return Err(FormError::ReadOnly(f.name.clone()));
             }
             let Some(state) = f.widgets.get(*i).and_then(|w| w.on_state.clone()) else {
                 return invalid(format!("{:?} has no button {} with an on state", f.name, i.saturating_add(1)));
             };
-            if f.kind == FieldKind::Radio && radio_change_blocked(f, Some(&state), Some(*i)) {
+            if !remote && f.kind == FieldKind::Radio && radio_change_blocked(f, Some(&state), Some(*i)) {
                 return Err(FormError::ReadOnly(f.name.clone()));
             }
             set_states(doc, f, Some(&state), Some(*i))
@@ -406,10 +450,10 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
                 let opts: Vec<&str> = (0..f.widgets.len()).filter_map(|i| f.export_of(i)).collect();
                 return invalid(format!("{:?} has no option {c:?} (options: {})", f.name, opts.join(", ")));
             }
-            if choice.is_none() && f.has(flags::NO_TOGGLE_TO_OFF) && !f.value.is_empty() {
+            if !remote && choice.is_none() && f.has(flags::NO_TOGGLE_TO_OFF) && !f.value.is_empty() {
                 return invalid(format!("{:?} must keep one option selected", f.name));
             }
-            if radio_change_blocked(f, choice.as_deref(), None) {
+            if !remote && radio_change_blocked(f, choice.as_deref(), None) {
                 return Err(FormError::ReadOnly(f.name.clone()));
             }
             set_states(doc, f, choice.as_deref(), None)
@@ -1003,7 +1047,7 @@ pub fn reset_with_formatting(
         // A reset is not blocked by NoToggleToOff: go through the writer directly.
         let mut tmp = f.clone();
         tmp.flags &= !flags::NO_TOGGLE_TO_OFF;
-        match write_value_impl(doc, &tmp, &v, scripts, true) {
+        match write_value_impl(doc, &tmp, &v, scripts, Write::Reset) {
             Ok(()) => {
                 changed += 1;
                 if matches!(f.kind, FieldKind::Text | FieldKind::Combo | FieldKind::List) {

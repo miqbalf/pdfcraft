@@ -44,6 +44,8 @@ pdfcraft-fonts = { workspace = true }
 flate2.workspace = true
 pdfcraft-model = { workspace = true }
 pdfcraft-xfa = { workspace = true }
+# The sweep feeds hostile live field props and values (PB2) to pdfcraft-forms.
+pdfcraft-forms = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }
