@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 craft-docpath = { workspace = true }
+# Save As = Export: the one list of formats PdfCraft writes and its naming rules (`export::SAVE_AS`),
+# shared by the app and automation. std only.
+craft-share = { workspace = true }
 craft-image-codecs = { workspace = true }
 pdfcraft-measure = { workspace = true }
 image = { version = "0.25", default-features = false }
@@ -38,12 +41,19 @@ pdfcraft-create = { workspace = true }
 pdfcraft-model = { workspace = true }
 pdfcraft-geom = { workspace = true }
 thiserror = { workspace = true }
+# The e-sign mark's JSON form (`esign::graphic`): PNGs travel as base64. Both already in Cargo.lock.
+base64 = "0.23"
+# `float_roundtrip`: a mark written as JSON text and read again is the same doubles, bit for bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 # Already in the graph (url and idna through webbrowser, icu_properties through boa): they show
 # the host of a document's link the way the browser reads it (links::display_host).
 url = "2.5"
 idna = "1.1"
 icu_properties = "2.3"
 unicode-segmentation = "1.13"
+# The e-sign wire dates (`YYYY-MM-DDTHH:MM:SSZ`) and the audit trail's times; std only here, the
+# native target below adds `clock`. Already in Cargo.lock.
+chrono = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Already in the graph through lopdf; used only for the local UTC offset ("today"). The workspace

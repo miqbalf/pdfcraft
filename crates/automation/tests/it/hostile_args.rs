@@ -22,6 +22,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pdfcraft_automation::file_access::AutomationRoots;
 use pdfcraft_automation::{Automation, ToolError, tools};
@@ -311,6 +312,136 @@ fn no_tool_panics_on_hostile_arguments() {
     }
     let _ = std::fs::remove_dir_all(&root);
     assert!(failures.is_empty(), "{} tool call(s) panicked; the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}
+
+/// A one-page PDF with a classic cross-reference table.
+fn one_page_pdf() -> Vec<u8> {
+    let objs =
+        ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>"];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut at = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        at.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for a in at {
+        out.extend_from_slice(format!("{a:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// The e-sign mark JSON (`esign::graphic_from_json`) is a hostile-input surface of its own: a
+/// signer's browser sends it to the seal worker. Every zoo value, whole or inside each field of
+/// each kind, and the refused cases must come back as an error or an `Ok`, never a panic; the
+/// cases past a cap must be refused as too large.
+#[test]
+fn graphic_from_json_survives_hostile_input() {
+    use base64::Engine as _;
+    use pdfcraft_engine::esign::{EsignError, graphic_from_json};
+
+    let call = |v: &Value| catch_unwind(AssertUnwindSafe(|| graphic_from_json(v, "Alice Example"))).map_err(|_| format!("panic on {v}"));
+    // Every mark that is accepted must also be drawable: signing with it may not fail.
+    let id = pdfcraft_sign::pkcs12::open(
+        &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../sign/tests/data/ec-p256.p12")).expect("test ID"),
+        "test",
+    )
+    .expect("open the ID");
+    let page = Arc::new(one_page_pdf());
+    let draws = |g: &pdfcraft_sign::Graphic| -> Result<(), String> {
+        let doc = pdfcraft_cos::Document::open(page.clone()).map_err(|e| format!("fixture: {e}"))?;
+        let opts = pdfcraft_sign::SignOptions {
+            rect: Some([20.0, 20.0, 220.0, 80.0]),
+            date: "D:20261123000000Z".into(),
+            graphic: Some(g.clone()),
+            ..Default::default()
+        };
+        let signed = catch_unwind(AssertUnwindSafe(|| pdfcraft_sign::sign(&doc, &id, &opts))).map_err(|_| format!("panic drawing {g:?}"))?;
+        signed.map(|_| ()).map_err(|e| format!("an accepted mark {g:?} does not draw: {e}"))
+    };
+    let mut failures = Vec::new();
+    let mut check = |v: Value| match call(&v) {
+        Err(e) => failures.push(e),
+        Ok(Ok(g)) => {
+            if let Err(e) = draws(&g) {
+                failures.push(e);
+            }
+        }
+        Ok(Err(_)) => {}
+    };
+    let keys = ["kind", "strokes", "text", "png", "name", "x"];
+    let kinds = ["strokes", "typed", "name", "image", "outlines", ""];
+    for bad in zoo() {
+        check(bad.clone());
+        for kind in kinds {
+            for key in keys {
+                let mut obj = serde_json::Map::new();
+                obj.insert("kind".into(), json!(kind));
+                obj.insert(key.into(), bad.clone());
+                check(Value::Object(obj));
+            }
+            check(json!({ "kind": kind, "strokes": [[bad.clone()], bad.clone()], "text": bad.clone() }));
+            check(json!({ "kind": kind, "strokes": [[[bad.clone(), bad.clone()]]] }));
+        }
+    }
+
+    // The refused cases: past each cap by one, and the shapes that are not a mark.
+    let stroke = |n: usize| Value::Array((0..n).map(|i| json!([i as f64 / 4000.0, 0.5])).collect());
+    let png_header = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut huge = png_header.to_vec();
+    huge.resize(512 * 1024 + 1, 0);
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let too_large = [
+        json!({ "kind": "strokes", "strokes": vec![stroke(1); 65] }),
+        json!({ "kind": "strokes", "strokes": [stroke(2001)] }),
+        json!({ "kind": "typed", "text": "a".repeat(101) }),
+        json!({ "kind": "image", "png": b64(&huge) }),
+        json!({ "kind": "image", "png": "A".repeat(2_000_000) }),
+    ];
+    for v in &too_large {
+        match call(v) {
+            Ok(Err(EsignError::GraphicTooLarge(_))) => {}
+            other => failures.push(format!("not refused as too large: {other:?}")),
+        }
+    }
+    let bad_graphic = [
+        json!({ "kind": "strokes", "strokes": [[[f64::NAN, 0.0]]] }),
+        json!({ "kind": "strokes", "strokes": [[[-1e308, 0.0], [1e308, 0.0]]] }),
+        json!({ "kind": "image", "png": b64(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16]) }),
+        json!({ "kind": "image", "png": b64(&png_header) }),
+        json!({ "kind": "scribble" }),
+        json!([]),
+    ];
+    for v in &bad_graphic {
+        match call(v) {
+            Ok(Err(EsignError::BadGraphic(_))) => {}
+            other => failures.push(format!("not refused as a bad graphic: {other:?}")),
+        }
+    }
+    // Marks on the edge of every cap are accepted and drawn.
+    let side = 1024u32;
+    let pixels: Vec<u8> = (0..side * side * 4).map(|i| (i % 251) as u8).collect();
+    let image = craft_image_codecs::Image::from_u8(side, side, craft_image_codecs::ChannelLayout::Rgba, pixels).expect("image");
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("encode");
+    let edges = [
+        json!({ "kind": "strokes", "strokes": [[[-1000.0, 1000.0], [1000.0, -1000.0]]] }),
+        json!({ "kind": "strokes", "strokes": vec![stroke(2000); 64] }),
+        json!({ "kind": "typed", "text": "W".repeat(100) }),
+        json!({ "kind": "image", "png": b64(&png) }),
+    ];
+    for v in &edges {
+        match call(v) {
+            Ok(Ok(g)) => {
+                if let Err(e) = draws(&g) {
+                    failures.push(e);
+                }
+            }
+            other => failures.push(format!("an edge mark was not accepted: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }
 
 #[test]
