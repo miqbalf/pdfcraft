@@ -1491,20 +1491,12 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
     if browse {
         app.pick_signature_image();
     }
-    if req.apply {
-        let d = std::mem::take(&mut app.signature_draft);
-        let tool = if d.initials {
-            app.initials = d.saved();
-            crate::fill_sign::FillTool::Initials
-        } else {
-            app.signature = d.saved();
-            crate::fill_sign::FillTool::Signature
-        };
-        app.fill_tool = tool;
-        app.quick_tool = crate::QuickTool::Fill(tool);
-        app.toast = None;
+    // A mark refused at the caps keeps the dialog open, with the drawing and the reason.
+    let applied = req.apply && app.signature_pad_applied();
+    if !req.apply && cancel {
+        app.sign_pick_cancelled();
     }
-    req.close = req.apply || cancel;
+    req.close = applied || cancel;
     false
 }
 
