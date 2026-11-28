@@ -21,6 +21,7 @@ mod import;
 mod labels;
 mod outline;
 mod outline_io;
+pub mod pagepack;
 mod pdfx;
 mod prune;
 mod templates;

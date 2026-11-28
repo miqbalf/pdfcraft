@@ -12,7 +12,11 @@ workspace = true
 pdfcraft-content = { workspace = true }
 pdfcraft-cos = { workspace = true }
 thiserror = { workspace = true }
+# Page content packages are named by their SHA-256 on the wire (the live blob store keys them so).
+sha2 = "0.11"
 
 [dev-dependencies]
 pdfcraft-oracle = { workspace = true }
 hayro-syntax = { workspace = true }
+# Page content packages are checked by rendering the page before and after.
+pdfcraft-render = { workspace = true }
