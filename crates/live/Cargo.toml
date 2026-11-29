@@ -11,8 +11,10 @@ workspace = true
 [features]
 # An in-memory relay so tests can join a real session with no server (dev use only).
 test-util = ["craft-live/test-util"]
-# The native socket hub, for the desktop app's live sessions (lane PF).
-native-hub = ["craft-collab/native-hub", "dep:tokio", "dep:ureq"]
+# The native socket hub and blob client, for the desktop app's live sessions (lane PF).
+native-hub = ["craft-collab/native-hub", "dep:tokio", "blob-http"]
+# K3's blob routes over native HTTP for the desktop app (`blob::HttpBlobs`).
+blob-http = ["dep:ureq"]
 
 [dependencies]
 pdfcraft-cos = { workspace = true }
@@ -32,13 +34,23 @@ log = { workspace = true }
 # Cargo.lock, MIT OR Apache-2.0).
 sha2 = "0.11"
 base64 = "0.23"
-# The desktop hub's background connect and the blob store over native HTTP (feature `native-hub`;
-# both already in Cargo.lock, ureq with pdfcraft-cli's features).
+# The desktop hub's background connect (feature `native-hub`; already in Cargo.lock).
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"], optional = true }
+
+# The browser's blob client (`blob::WebBlobs`): K3's routes over the page's fetch.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Headers", "Request", "RequestCredentials", "RequestInit", "Response", "Window"] }
 
 [dev-dependencies]
 craft-live = { workspace = true, features = ["test-util"] }
 # The relay tests (feature `native-hub`) sign tickets as the server does.
 hmac = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# Content edits are checked by rendering every page on every peer.
+pdfcraft-render = { workspace = true }

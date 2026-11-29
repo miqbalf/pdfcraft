@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use pdfcraft_engine::{DocId, Edit, Session};
-use pdfcraft_live::desktop::{self, Desk, DeskEvent, DesktopHub, Monotonic, NativeBlobs, Runtime, SessionError, SessionFile};
+use pdfcraft_live::desktop::{self, Desk, DeskEvent, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
 use pdfcraft_live::{Gate, PdfLive};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::live_desk::{LiveDesk, LiveRoute};
@@ -24,8 +24,6 @@ use serde_json::{Value, json};
 pub struct DesktopLive {
     live: PdfLive<DesktopHub>,
     desk: Desk,
-    /// Kept for page packages (lane PO); it follows the renewed tickets.
-    blobs: Option<NativeBlobs>,
     file: SessionFile,
     _runtime: Runtime,
 }
@@ -94,18 +92,16 @@ fn start(app: &mut PdfCraftApp, session: &Path, file: &SessionFile, relay: &str,
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     let hub = desktop::connect(&runtime, file, relay);
     let uid = file.uid().unwrap_or_else(|| "user".to_owned());
-    let live = PdfLive::start(hub, &file.doc(), &mut app.session, doc, &uid, file.access()).map_err(|e| e.to_string())?;
+    let mut live = PdfLive::start(hub, &file.doc(), &mut app.session, doc, &uid, file.access()).map_err(|e| e.to_string())?;
+    // Page packages too large to travel inline (lane PO); the desk hands it renewed tickets.
+    if let Some(blobs) = desktop::blob_client(file) {
+        live.set_blob_client(Box::new(blobs));
+    }
     log::info!("live: joining room {} for file {:?}", file.room, file.file_id);
     if !file.saver {
         app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned());
     }
-    Ok(DesktopLive {
-        live,
-        desk: Desk::new(session, file, Box::new(Monotonic::default())),
-        blobs: NativeBlobs::new(file),
-        file: file.clone(),
-        _runtime: runtime,
-    })
+    Ok(DesktopLive { live, desk: Desk::new(session, file, Box::new(Monotonic::default())), file: file.clone(), _runtime: runtime })
 }
 
 /// `HH:MM` in local time.
@@ -138,12 +134,7 @@ impl LiveDesk for DesktopLive {
             }
             Some(DeskEvent::Restarted) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::RESTARTED_TEXT).to_owned()),
             Some(DeskEvent::NotSaving) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned()),
-            Some(DeskEvent::Renewed) => {
-                if let Some(blobs) = &self.blobs {
-                    blobs.set_ticket(self.desk.ticket());
-                }
-            }
-            None => {}
+            Some(DeskEvent::Renewed) | None => {}
         }
         true
     }
@@ -155,8 +146,16 @@ impl LiveDesk for DesktopLive {
         if !self.live.editable() {
             return LiveRoute::Refused(self.live.not_editable());
         }
-        if let Gate::Refused(why) = self.live.gate(edit) {
-            return LiveRoute::Refused(why);
+        match self.live.gate(edit) {
+            Gate::Refused(why) => return LiveRoute::Refused(why),
+            // A page content edit runs in lane PO's queue under its pages' locks, at a later pump.
+            Gate::Ordered => {
+                return match self.live.run_content(edit.clone()) {
+                    Ok(()) => LiveRoute::Taken,
+                    Err(why) => LiveRoute::Refused(why),
+                };
+            }
+            _ => {}
         }
         match edit {
             // Through the live tombstones, never the engine's own delete (PC).
@@ -190,6 +189,8 @@ impl LiveDesk for DesktopLive {
             "read_only": self.file.access() == pdfcraft_live::Access::Read,
             "room": self.file.room,
             "saver": self.file.saver,
+            "content_pending": self.live.content_pending(),
+            "loading_pages": self.live.loading_pages().len(),
             "doc": self.live.doc().0,
         })
     }

@@ -6,8 +6,8 @@
 //! [`PdfLive::take_notices`].
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_collab::Hub;
 pub use craft_live::{Access, LiveStatus, Peer};
@@ -78,10 +78,27 @@ impl LiveUndoHook for UndoHook {
     }
 }
 
+/// The clock lane PO's locks and the link's carets run on, in milliseconds.
+pub(crate) type Clock = Arc<Mutex<Box<dyn FnMut() -> f64 + Send>>>;
+
+fn default_clock() -> Clock {
+    #[cfg(not(target_arch = "wasm32"))]
+    let clock: Box<dyn FnMut() -> f64 + Send> = {
+        let start = std::time::Instant::now();
+        Box::new(move || start.elapsed().as_secs_f64() * 1000.0)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let clock: Box<dyn FnMut() -> f64 + Send> = Box::new(js_sys::Date::now);
+    Arc::new(Mutex::new(clock))
+}
+
 /// One PDF edited live.
 pub struct PdfLive<H: Hub> {
-    core: LiveEditing<H, Pdf>,
-    map: Mapping,
+    pub(crate) core: LiveEditing<H, Pdf>,
+    pub(crate) map: Mapping,
+    /// Page content (lane PO).
+    pub(crate) content: crate::content::ContentState,
+    pub(crate) clock: Clock,
     /// The label stacks the installed undo hook started from.
     labels: (Vec<Label>, Vec<Label>),
     /// The installed hook took a press since.
@@ -103,7 +120,14 @@ impl<H: Hub> PdfLive<H> {
         }
         let mut map = Mapping::new(doc, uid, signed);
         map.order = seed.page_order();
-        let mut live = PdfLive { core, map, labels: (Vec::new(), Vec::new()), pressed: Arc::new(AtomicBool::new(false)) };
+        let mut live = PdfLive {
+            core,
+            map,
+            content: crate::content::ContentState::default(),
+            clock: default_clock(),
+            labels: (Vec::new(), Vec::new()),
+            pressed: Arc::new(AtomicBool::new(false)),
+        };
         let queue = live.core.queue();
         session.set_edit_observer(
             doc,
@@ -155,6 +179,7 @@ impl<H: Hub> PdfLive<H> {
         for p in &peers {
             self.map.tombs.names.insert(craft_live::uid_of(&p.id).to_owned(), p.display.clone());
         }
+        self.content_step(session);
         self.refresh_hook(session);
         peers
     }
@@ -186,13 +211,18 @@ impl<H: Hub> PdfLive<H> {
     }
 
     /// Whether `edit` may run while live; a refusal carries the reason to show on the greyed
-    /// command. Signed files refuse every edit.
+    /// command. Signed files refuse every edit. [`Gate::Ordered`]: run it with
+    /// [`PdfLive::run_content`]; it is refused while another editor holds one of its pages
+    /// ("Bob is editing page 3").
     #[must_use]
     pub fn gate(&self, edit: &Edit) -> Gate {
         if self.map.signed {
             return Gate::Refused(SIGNED_TEXT.to_owned());
         }
-        gate(edit)
+        match gate(edit) {
+            Gate::Ordered => self.content_gate(edit),
+            g => g,
+        }
     }
 
     /// Notices since the last call: the link's lines, then the mapping's (with Restore where
@@ -283,9 +313,12 @@ impl<H: Hub> PdfLive<H> {
         &mut self.core
     }
 
-    /// The clock carets are limited by, in milliseconds (a browser host passes the page's).
+    /// The clock carets, lock waits and edit modes run on, in milliseconds (a browser host
+    /// passes the page's).
     pub fn set_clock(&mut self, clock: Box<dyn FnMut() -> f64 + Send>) {
-        self.core.set_clock(clock);
+        *self.clock.lock().unwrap_or_else(PoisonError::into_inner) = clock;
+        let shared = self.clock.clone();
+        self.core.set_clock(Box::new(move || (*shared.lock().unwrap_or_else(PoisonError::into_inner))()));
     }
 
     /// The peer's payload as a caret, for a host that reads presence itself.

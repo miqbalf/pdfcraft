@@ -1,10 +1,12 @@
 //! What runs while live (PL1 §1), on top of the engine's [`live_scope`]: lock-free kinds run,
-//! content edits wait for lane PO, and the rest is greyed out with its reason.
+//! content edits run under page locks ([`crate::PdfLive::run_content`]), and the rest is greyed
+//! out with its reason.
 
 use pdfcraft_engine::{Edit, LiveClass, live_scope};
 
-/// Page content (an ordered edit under a page lock) is not shared yet: lane PO replaces this.
-pub const CONTENT_IN_PO_TEXT: &str = "Page content can't be edited while others edit yet.";
+/// New pages that bring content of their own (inserted from another file, replaced, spawned from
+/// a template) are not shared yet. Content edits of existing pages are (lane PO).
+pub const CONTENT_IN_PO_TEXT: &str = "Pages from another file can't be added while others edit yet.";
 /// A lock-free kind whose bytes (attachments, pictures, imported pages) are not shared yet.
 pub const NOT_SHARED_TEXT: &str = "This change isn't shared while others edit yet.";
 /// Signed and certified PDFs are read-only in live (owner, 2026-11-28).
@@ -16,6 +18,8 @@ pub const SIGNED_TEXT: &str = "Signed PDFs are read-only while others edit.";
 pub enum Gate {
     /// Runs as usual; the observer reports it.
     Free,
+    /// Page content: run it with [`crate::PdfLive::run_content`], under its pages' locks.
+    Ordered,
     /// Greyed out, with the reason as the tooltip.
     Refused(String),
 }
@@ -25,7 +29,7 @@ pub enum Gate {
 pub fn gate(edit: &Edit) -> Gate {
     match live_scope(edit) {
         LiveClass::Refused(r) => return Gate::Refused(r.text().to_owned()),
-        LiveClass::Ordered { .. } => return Gate::Refused(CONTENT_IN_PO_TEXT.to_owned()),
+        LiveClass::Ordered { .. } => return Gate::Ordered,
         _ => {}
     }
     match edit {

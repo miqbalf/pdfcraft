@@ -808,6 +808,11 @@ fn form_pdf() -> Vec<u8> {
         "<< /FT /Btn /T (pick) /Ff 32768 /Kids [7 0 R] >>",
         "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [10 50 30 70] /P 3 0 R >>",
     ];
+    pdf_of(&objs)
+}
+
+/// A PDF of the given object bodies (1-based), with a classic cross-reference table.
+fn pdf_of(objs: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut at = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -940,6 +945,144 @@ fn live_peer_entries_and_presence_survive_hostile_input() {
         }));
         if r.is_err() {
             failures.push(format!("panic on presence {short}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}
+
+/// A live page content package (`pagepack::install`) arrives from a peer or the blob store: any
+/// bytes at all must come back as `Ok` or a refusal, never a panic, and a refusal must leave the
+/// document unchanged. Packaging a page of a hostile file must not panic either.
+#[test]
+fn page_content_packages_survive_hostile_input() {
+    use pdfcraft_cos::Document;
+    use pdfcraft_organize::pagepack::{install, package};
+
+    let deep = format!("<< /Type /Page /Parent 2 0 R /Resources << /Font {}0{} >> >>", "[".repeat(5_000), "]".repeat(5_000));
+    let wide = format!("<< /Type /Page /Parent 2 0 R /Contents [{}] >>", "3 0 R ".repeat(100_000));
+    let hostile: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("header only", b"%PDF-1.7\n".to_vec()),
+        ("garbage", (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()),
+        ("one page", one_page_pdf()),
+        (
+            "contents refer to themselves",
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /Contents 3 0 R /Resources 3 0 R >>",
+            ]),
+        ),
+        (
+            "page is its own kid",
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [2 0 R 3 0 R] /Count 999999999 >>",
+                "<< /Type /Page /Parent 2 0 R >>",
+            ]),
+        ),
+        (
+            "dangling references",
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /Contents 99 0 R /Resources << /XObject << /X 98 0 R >> >> >>",
+            ]),
+        ),
+        ("nested deeply", pdf_of(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", &deep])),
+        (
+            "a hundred thousand contents",
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                &wide,
+                "<< /Length 0 >>\nstream\n\nendstream",
+            ]),
+        ),
+        (
+            "annotations not an array",
+            pdf_of(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /Annots 7 >>"]),
+        ),
+        (
+            "script out of reach",
+            pdf_of(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R >>",
+                "<< /S /JavaScript /JS (app.alert(1)) >>",
+            ]),
+        ),
+        (
+            "encrypt entry without a handler",
+            String::from_utf8_lossy(&one_page_pdf()).replace("/Root 1 0 R >>", "/Root 1 0 R /Encrypt << /Filter /Nope /V 9 >> >>").into_bytes(),
+        ),
+    ];
+    let target_bytes = one_page_pdf();
+    let mut failures = Vec::new();
+    for (what, bytes) in &hostile {
+        let mut truncations = vec![bytes.clone()];
+        if bytes.len() > 16 {
+            truncations.push(bytes[..bytes.len() / 2].to_vec());
+        }
+        for b in truncations {
+            let mut doc = Document::open(Arc::new(target_bytes.clone())).expect("target opens");
+            let page = pdfcraft_organize::pages(&doc).expect("pages")[0].obj;
+            match catch_unwind(AssertUnwindSafe(|| install(&mut doc, page, &b))) {
+                Err(_) => failures.push(format!("install panicked on {what}")),
+                Ok(Err(_)) if !doc.modified_objects().is_empty() => failures.push(format!("a refused {what} changed the document")),
+                Ok(_) => {}
+            }
+        }
+        if let Ok(source) = Document::open(Arc::new(bytes.clone())) {
+            let pages = pdfcraft_organize::pages(&source).unwrap_or_default();
+            for p in pages.iter().take(4) {
+                if catch_unwind(AssertUnwindSafe(|| package(&source, p.obj))).is_err() {
+                    failures.push(format!("package panicked on {what}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A page's `content` from a peer (lane PO): every zoo value, whole or as each key of a content
+/// package (and inline bytes that are no PDF), is read and installed (the worker's save) with no
+/// panic; a package that does not match its name is never installed.
+#[test]
+fn live_page_content_values_survive_hostile_input() {
+    use pdfcraft_live::{PageContent, Refs, install_packages, land_all, snapshot};
+
+    let bytes = Arc::new(form_pdf());
+    let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+    let good = snapshot(&open());
+    let page = good.pages.keys().next().cloned().expect("a page");
+    let sha = "a".repeat(64);
+    let mut values = Vec::new();
+    for bad in zoo() {
+        values.push(bad.clone());
+        for key in ["rev", "sha256", "size", "inline", "dup"] {
+            let mut m = serde_json::json!({ "rev": 1, "sha256": sha, "size": 3, "inline": "AQID" });
+            m[key] = bad.clone();
+            values.push(m);
+        }
+    }
+    let mut failures = Vec::new();
+    for v in values {
+        let short = v.to_string().chars().take(120).collect::<String>();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut snap = good.clone();
+            snap.pages.get_mut(&page).expect("page").insert("content".into(), v.clone());
+            let _ = PageContent::of(&snap.pages[&page]);
+            let mut d = open();
+            let _ = land_all(&mut d, &snap, &mut Refs::default());
+            let before = d.modified_objects();
+            let _ = install_packages(&mut d, &snap, &mut |_| Some(vec![1, 2, 3]));
+            before == d.modified_objects()
+        }));
+        match r {
+            Err(_) => failures.push(format!("panic on {short}")),
+            Ok(false) => failures.push(format!("a package that does not match its name was installed: {short}")),
+            Ok(true) => {}
         }
     }
     assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));

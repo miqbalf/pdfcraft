@@ -536,6 +536,8 @@ fn a_comment_with_more_text_than_live_carries_is_refused_not_cut() {
     );
 }
 
+mod content;
+
 mod desktop;
 
 /// Records what the crate logs, so a test can check that no ticket reaches the log.

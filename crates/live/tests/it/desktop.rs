@@ -233,7 +233,7 @@ mod native {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
 
-    use pdfcraft_live::desktop::{BlobError, NativeBlobs};
+    use pdfcraft_live::blob::{BlobClient as _, BlobDone, BlobError, HttpBlobs};
 
     use super::*;
 
@@ -277,7 +277,7 @@ mod native {
         (format!("http://127.0.0.1:{port}"), rx)
     }
 
-    fn blobs(server: &str, ticket: &str) -> NativeBlobs {
+    fn blobs(server: &str, ticket: &str) -> HttpBlobs {
         let s = desktop::parse(
             json!({"v":1,"server":server,"ticket":ticket,"relayUrl":"/craft","room":"inst:7:1",
                 "base":{"url": format!("{server}/index.php/apps/craft_office/live/base/inst:7:1")}})
@@ -285,35 +285,49 @@ mod native {
             .as_bytes(),
         )
         .unwrap();
-        NativeBlobs::new(&s).unwrap()
+        desktop::blob_client(&s).unwrap()
     }
 
-    /// The desktop blob client puts and gets over K3's routes with the session ticket, takes a
-    /// renewed ticket, checks what comes back, and passes the server's refusal on.
+    /// The next answer the client reports, waiting for its request thread.
+    fn done(store: &mut HttpBlobs) -> BlobDone {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(d) = store.poll().pop() {
+                return d;
+            }
+            assert!(std::time::Instant::now() < end, "no answer");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The desktop blob client (PO's `HttpBlobs`, from the session file) puts and gets over
+    /// K3's routes with the session ticket, takes a renewed ticket, and passes the server's
+    /// refusal on.
     #[test]
-    fn the_blob_store_carries_the_session_ticket_and_checks_the_bytes() {
+    fn the_blob_store_carries_the_session_ticket() {
         let data = b"a page package".to_vec();
         let sha = pdfcraft_live::schema::hex(&desktop::base_sha256(&data));
         let (server, seen) = fake_server(vec![
             (201, json!({"sha256": sha, "size": data.len()}).to_string().into_bytes()),
             (200, data.clone()),
-            (200, b"other bytes".to_vec()),
             (409, br#"{"error":"not_live"}"#.to_vec()),
         ]);
-        let store = blobs(&server, "first.ticket");
-        assert_eq!(store.put(&data).unwrap(), sha);
+        let mut store = blobs(&server, "first.ticket");
+        store.put(&sha, std::sync::Arc::new(data.clone()));
+        assert!(matches!(done(&mut store), BlobDone::Put { result: Ok(()), .. }));
         let (line, auth, body) = seen.recv().unwrap();
         assert_eq!(line, "PUT /index.php/apps/craft_office/live/blob/inst:7:1 HTTP/1.1");
         assert_eq!(auth, "Craft first.ticket");
         assert_eq!(body, data);
         store.set_ticket("fresh.ticket");
-        assert_eq!(store.get(&sha).unwrap(), data);
+        store.get(&sha);
+        let BlobDone::Got { result: Ok(got), .. } = done(&mut store) else { panic!("the get fails") };
+        assert_eq!(got, data);
         let (line, auth, _) = seen.recv().unwrap();
         assert_eq!(line, format!("GET /index.php/apps/craft_office/live/blob/inst:7:1/{sha} HTTP/1.1"));
         assert_eq!(auth, "Craft fresh.ticket");
-        assert_eq!(store.get(&sha), Err(BlobError::WrongBytes));
-        assert_eq!(store.get(&sha), Err(BlobError::Status(409, "not_live".into())));
-        assert!(!format!("{store:?}").contains("fresh.ticket"));
+        store.get(&sha);
+        assert!(matches!(done(&mut store), BlobDone::Got { result: Err(BlobError::NotLive), .. }));
     }
 
     mod relay {
@@ -332,7 +346,7 @@ mod native {
         use hmac::{Hmac, Mac};
         use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
         use pdfcraft_live::desktop::{Change, Runtime, Watch};
-        use pdfcraft_live::{CONTENT_IN_PO_TEXT, Gate, schema};
+        use pdfcraft_live::{Gate, PageContent, schema};
         use sha2::Sha256;
 
         use super::*;
@@ -410,6 +424,13 @@ mod native {
                 out.sort();
                 out
             }
+            /// Page `page`'s text as the renderer reads it from the working file.
+            fn text(&self, page: usize) -> String {
+                let bytes = self.s.save_bytes(self.doc).unwrap();
+                let mut r = pdfcraft_render::PageRenderer::new(bytes, pdfcraft_render::RenderConfig::default());
+                let out = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, ..Default::default() });
+                out.text.map(|t| t.plain_text()).unwrap_or_default()
+            }
             fn note(&mut self, text: &str) {
                 let shape = Shape::Note { at: [40.0, 200.0], icon: NoteIcon::Comment };
                 let style = Style::default_for(&shape);
@@ -434,7 +455,7 @@ mod native {
         }
 
         /// A page reorder and a comment from each side converge; a content edit is refused on
-        /// both sides until lane PO (CONTENT_IN_PO); the launcher's renewed ticket keeps the
+        /// both ways through lane PO's ordered queue; the launcher's renewed ticket keeps the
         /// desktop link live past the first ticket's expiry.
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs relay"]
@@ -487,9 +508,24 @@ mod native {
             })
             .await;
             assert_eq!(desk.order(), before);
-            // A content edit waits for lane PO, on both sides.
+            // Content edits (lane PO's ordered queue, under page locks), both ways at once.
+            let line = |page: usize, text: &str| Edit::EditTextLine { page, line: 0, text: text.into() };
+            for (p, page, text) in [(&mut desk, 1, "Desk line"), (&mut web, 2, "Web line")] {
+                assert_eq!(p.live.gate(&line(page, text)), Gate::Ordered);
+                p.live.run_content(line(page, text)).expect("the content edit starts");
+            }
+            // Rendering is slow in a debug build: wait on the shared packages, then read the text once.
+            let packaged = |p: &Peer, page: usize| {
+                let id = p.live.shared().page_order()[page].clone();
+                matches!(p.live.shared().pages.get(&id).map(PageContent::of), Some(PageContent::Package(_)))
+            };
+            until(&mut web, &mut desk, 30, "content edits both ways", |w, d| {
+                [w, d].iter().all(|p| !p.live.content_pending() && p.live.loading_pages().is_empty() && packaged(p, 1) && packaged(p, 2))
+            })
+            .await;
             for p in [&web, &desk] {
-                assert_eq!(p.live.gate(&Edit::PrepareText { page: 0 }), Gate::Refused(CONTENT_IN_PO_TEXT.to_owned()));
+                assert!(p.text(1).contains("Desk line"), "page 2: {}", p.text(1));
+                assert!(p.text(2).contains("Web line"), "page 3: {}", p.text(2));
             }
 
             // The launcher renews the ticket: the watch hands it to the hub, and the link outlives

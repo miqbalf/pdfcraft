@@ -27,6 +27,7 @@ use pdfcraft_engine::Session;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::blob::BlobRoutes;
 use crate::session::{Access, LiveStatus, PdfLive};
 
 /// The session file format this build reads.
@@ -292,25 +293,24 @@ impl SessionFile {
         claims(&self.ticket)?.get("uid")?.as_str().filter(|u| !u.is_empty()).map(str::to_owned)
     }
 
-    /// Where the room's blobs are (K2/K3 `PUT|GET …/live/blob/<room>`): beside `base.url` when
-    /// it is on the server (so a server without pretty URLs keeps its `/index.php`), otherwise
-    /// under the server's `/index.php`. `None` when the server is not an `http(s)` URL.
+    /// The room's blob routes (K2/K3 `PUT|GET …/live/blob/<room>`) with the session's ticket,
+    /// for [`crate::PdfLive::set_blob_client`]: beside `base.url` when it is on the server (so a
+    /// server without pretty URLs keeps its `/index.php`), otherwise under the server's
+    /// `/index.php`. `None` when the server is not an `http(s)` URL.
     #[must_use]
-    pub fn blob_root(&self) -> Option<String> {
+    pub fn blob_routes(&self) -> Option<BlobRoutes> {
         let (scheme, host, server_path) = split_origin(&self.server)?;
         if !matches!(scheme.as_str(), "http" | "https") {
             return None;
         }
-        let room = encode_segment(&self.room);
         let beside_base = self.base_url.as_deref().and_then(|url| {
             let (s, h, _) = split_origin(url)?;
             let at = url.find("/live/base/")?;
-            (s == scheme && h.eq_ignore_ascii_case(host)).then(|| format!("{}/live/blob/{room}", &url[..at]))
+            (s == scheme && h.eq_ignore_ascii_case(host)).then(|| format!("{}/live/blob", &url[..at]))
         });
-        Some(
-            beside_base
-                .unwrap_or_else(|| format!("{scheme}://{host}{}/index.php/apps/craft_office/live/blob/{room}", server_path.trim_end_matches('/'))),
-        )
+        let base =
+            beside_base.unwrap_or_else(|| format!("{scheme}://{host}{}/index.php/apps/craft_office/live/blob", server_path.trim_end_matches('/')));
+        Some(BlobRoutes::new(&base, &encode_segment(&self.room), &self.ticket))
     }
 }
 
@@ -619,6 +619,7 @@ impl Desk {
         let not_saving = (was_saving && !self.watch.saver()).then_some(DeskEvent::NotSaving);
         match change {
             Some(Change::Ticket(ticket)) => {
+                live.set_blob_ticket(&ticket);
                 live.core_mut().hub_mut().set_token(ticket);
                 not_saving.or(Some(DeskEvent::Renewed))
             }
@@ -698,7 +699,7 @@ impl Desk {
 }
 
 #[cfg(all(feature = "native-hub", not(target_arch = "wasm32")))]
-pub use native::{BlobError, DesktopHub, LazyHub, NativeBlobs, Runtime, connect};
+pub use native::{DesktopHub, LazyHub, Runtime, blob_client, connect};
 
 #[cfg(all(feature = "native-hub", not(target_arch = "wasm32")))]
 mod native {
@@ -716,7 +717,17 @@ mod native {
     const RETRY_MAX: Duration = Duration::from_secs(5);
 
     /// The links' runtime, kept by the window for as long as the session lasts.
-    pub struct Runtime(tokio::runtime::Runtime);
+    pub struct Runtime(Option<tokio::runtime::Runtime>, tokio::runtime::Handle);
+
+    impl Drop for Runtime {
+        /// Without waiting for the links' tasks: the window's frame (or a test's async code)
+        /// must not block on them.
+        fn drop(&mut self) {
+            if let Some(rt) = self.0.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
 
     impl Runtime {
         /// One worker thread, named for the logs.
@@ -724,12 +735,15 @@ mod native {
         /// # Errors
         /// Tokio's.
         pub fn new() -> std::io::Result<Runtime> {
-            tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("pdfcraft-live").enable_all().build().map(Runtime)
+            tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("pdfcraft-live").enable_all().build().map(|rt| {
+                let handle = rt.handle().clone();
+                Runtime(Some(rt), handle)
+            })
         }
 
         #[must_use]
         pub fn handle(&self) -> &tokio::runtime::Handle {
-            self.0.handle()
+            &self.1
         }
     }
 
@@ -867,135 +881,11 @@ mod native {
         }
     }
 
-    /// The largest blob the server takes (K3: 32 MiB).
-    const BLOB_MAX: usize = 32 << 20;
-
-    /// Why a blob call failed. Never names the ticket.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub enum BlobError {
-        /// The server answered with this status and error code (`not_live`: get a new ticket).
-        Status(u16, String),
-        /// No answer, or not a complete one.
-        Transport(String),
-        /// The bytes are over [`BLOB_MAX`].
-        TooLarge,
-        /// What came back is not the blob asked for.
-        WrongBytes,
-    }
-
-    impl std::fmt::Display for BlobError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                BlobError::Status(code, why) => write!(f, "the server refused the page data ({code} {why})"),
-                BlobError::Transport(why) => write!(f, "the page data could not be sent or fetched: {why}"),
-                BlobError::TooLarge => f.write_str("the page data is too large to share"),
-                BlobError::WrongBytes => f.write_str("the page data fetched is not what was asked for"),
-            }
-        }
-    }
-
-    impl std::error::Error for BlobError {}
-
-    /// The room's blob store over native HTTP (K2/K3 routes), with the session's ticket as
-    /// `Authorization: Craft <ticket>`: the desktop side of lane PO's `BlobClient`
-    /// (`put(bytes) -> sha`, `get(sha) -> bytes`). Blocking: call it off the UI thread.
-    pub struct NativeBlobs {
-        root: String,
-        ticket: Mutex<String>,
-        agent: ureq::Agent,
-    }
-
-    impl std::fmt::Debug for NativeBlobs {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("NativeBlobs").field("root", &self.root).field("ticket", &"<hidden>").finish()
-        }
-    }
-
-    impl NativeBlobs {
-        /// The store of `file`'s room; `None` when the server is not an `http(s)` URL.
-        #[must_use]
-        pub fn new(file: &SessionFile) -> Option<NativeBlobs> {
-            let root = file.blob_root()?;
-            let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
-            let agent = ureq::Agent::config_builder()
-                .tls_config(tls)
-                .timeout_global(Some(Duration::from_secs(60)))
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .max_redirects_will_error(false)
-                .build()
-                .new_agent();
-            Some(NativeBlobs { root, ticket: Mutex::new(file.ticket.clone()), agent })
-        }
-
-        /// Use the launcher's fresh ticket from now on.
-        pub fn set_ticket(&self, ticket: &str) {
-            ticket.clone_into(&mut self.ticket.lock().unwrap_or_else(PoisonError::into_inner));
-        }
-
-        fn auth(&self) -> String {
-            format!("Craft {}", self.ticket.lock().unwrap_or_else(PoisonError::into_inner))
-        }
-
-        /// Stores `bytes`; returns their SHA-256 (hex) as the server checked it.
-        ///
-        /// # Errors
-        /// [`BlobError`].
-        pub fn put(&self, bytes: &[u8]) -> Result<String, BlobError> {
-            if bytes.len() > BLOB_MAX {
-                return Err(BlobError::TooLarge);
-            }
-            let want = crate::schema::hex(&super::base_sha256(bytes));
-            let mut reply = self
-                .agent
-                .put(&self.root)
-                .header("Authorization", &self.auth())
-                .header("Content-Type", "application/octet-stream")
-                .send(bytes)
-                .map_err(|e| BlobError::Transport(e.to_string()))?;
-            let status = reply.status().as_u16();
-            let body = reply.body_mut().with_config().limit(64 * 1024).read_to_vec().map_err(|e| BlobError::Transport(e.to_string()))?;
-            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            if !matches!(status, 200 | 201) {
-                return Err(BlobError::Status(status, error_code(&answer)));
-            }
-            match answer.get("sha256").and_then(serde_json::Value::as_str) {
-                Some(sha) if sha == want => Ok(want),
-                _ => Err(BlobError::WrongBytes),
-            }
-        }
-
-        /// Fetches the blob `sha256` (hex), checked against it.
-        ///
-        /// # Errors
-        /// [`BlobError`].
-        pub fn get(&self, sha256: &str) -> Result<Vec<u8>, BlobError> {
-            if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(BlobError::WrongBytes);
-            }
-            let mut reply = self
-                .agent
-                .get(format!("{}/{}", self.root, sha256.to_ascii_lowercase()))
-                .header("Authorization", &self.auth())
-                .call()
-                .map_err(|e| BlobError::Transport(e.to_string()))?;
-            let status = reply.status().as_u16();
-            let body = reply.body_mut().with_config().limit(BLOB_MAX as u64 + 1).read_to_vec().map_err(|e| BlobError::Transport(e.to_string()))?;
-            if status != 200 {
-                let answer: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                return Err(BlobError::Status(status, error_code(&answer)));
-            }
-            if crate::schema::hex(&super::base_sha256(&body)) != sha256.to_ascii_lowercase() {
-                return Err(BlobError::WrongBytes);
-            }
-            Ok(body)
-        }
-    }
-
-    /// The server's error code (`{"error": …}`), or empty.
-    fn error_code(answer: &serde_json::Value) -> String {
-        answer.get("error").and_then(serde_json::Value::as_str).unwrap_or_default().chars().take(64).collect()
+    /// The room's blob client over native HTTP (lane PO's [`crate::blob::HttpBlobs`]) for
+    /// `file`; `None` when the server is not an `http(s)` URL.
+    #[must_use]
+    pub fn blob_client(file: &SessionFile) -> Option<crate::blob::HttpBlobs> {
+        file.blob_routes().map(crate::blob::HttpBlobs::new)
     }
 }
 
@@ -1073,13 +963,15 @@ mod tests {
     #[test]
     fn blobs_live_beside_the_base_url_on_the_server_or_under_index_php() {
         let pretty = parse(&file(r#","base":{"url":"https://cloud.example/apps/craft_office/live/base/inst:7:1?sha256=x"}"#)).unwrap();
-        assert_eq!(pretty.blob_root().unwrap(), "https://cloud.example/apps/craft_office/live/blob/inst:7:1");
+        assert_eq!(pretty.blob_routes().unwrap().put_url(), "https://cloud.example/apps/craft_office/live/blob/inst:7:1");
         let plain = parse(&file(r#","base":{"url":"https://cloud.example/index.php/apps/craft_office/live/base/inst:7:1"}"#)).unwrap();
-        assert_eq!(plain.blob_root().unwrap(), "https://cloud.example/index.php/apps/craft_office/live/blob/inst:7:1");
+        assert_eq!(plain.blob_routes().unwrap().get_url("ab"), "https://cloud.example/index.php/apps/craft_office/live/blob/inst:7:1/ab");
         // A base elsewhere is not followed; the room is encoded as one segment.
         let elsewhere = parse(&file(r#","base":{"url":"https://evil.example/apps/craft_office/live/base/x"}"#)).unwrap();
         let odd = SessionFile { room: "a/b c".into(), server: "https://cloud.example/nc/".into(), ..elsewhere };
-        assert_eq!(odd.blob_root().unwrap(), "https://cloud.example/nc/index.php/apps/craft_office/live/blob/a%2Fb%20c");
+        assert_eq!(odd.blob_routes().unwrap().put_url(), "https://cloud.example/nc/index.php/apps/craft_office/live/blob/a%2Fb%20c");
+        assert_eq!(odd.blob_routes().unwrap().auth(), format!("Craft {}", odd.ticket));
+        assert!(SessionFile { server: "file:///x".into(), ..odd }.blob_routes().is_none());
     }
 
     /// The launcher's rewrites, as a temporary file renamed over the session file: a fresh
@@ -1144,8 +1036,7 @@ mod tests {
         assert!(!format!("{watch:?}").contains("SECRET"));
         let desk = Desk::new(Path::new("/nonexistent"), &s, Box::new(Monotonic::default()));
         assert!(!format!("{desk:?}").contains("SECRET"));
-        #[cfg(feature = "native-hub")]
-        assert!(!format!("{:?}", NativeBlobs::new(&s).unwrap()).contains("SECRET"));
+        assert!(!format!("{:?}", s.blob_routes().unwrap()).contains("SECRET"));
     }
 
     #[test]

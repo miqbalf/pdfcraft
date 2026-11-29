@@ -3,7 +3,10 @@
 //! Each step writes only what differs, so landing what the file already holds changes nothing.
 //! Tombstones (PL1 §1, "Conflicts with annotations on deleted pages"):
 //! - a deleted page leaves the page tree, and the annotations on it are taken off with it;
-//! - a link or bookmark to a deleted page is written with no destination;
+//! - a bookmark to a deleted page is written with no destination ([`crate::outline`]), and so is
+//!   a link annotation: `land_annots` checks the target's tombstone itself, so the link loses its
+//!   `/Dest` or `/A` even while the page is still in the tree (a land of the annotation alone, or
+//!   a page tree that did not land);
 //! - a form field that is deleted, or whose widgets are all on deleted pages, leaves the
 //!   AcroForm; its object stays, and Restore puts it back;
 //! - Restore (clearing `del`) brings each back with every change made meanwhile.
@@ -125,7 +128,8 @@ fn page_state(id: &str, e: &Entry) -> Option<PageState> {
 }
 
 /// Pages made live: a blank page, or a duplicate of a page's base content (annotations come
-/// from the `annots` root). Content packages are lane PO's.
+/// from the `annots` root). A page with a content package starts blank; the package is
+/// installed afterwards ([`crate::content`]).
 struct LivePages<'a> {
     snap: &'a Snapshot,
 }
@@ -139,7 +143,9 @@ impl LivePages<'_> {
             let Some(src) = c.get(CONTENT_DUP).and_then(Value::as_str) else { return Some(c) };
             match self.snap.pages.get(src).and_then(|e| e.get(CONTENT)) {
                 Some(Value::String(s)) if s == CONTENT_BLANK => return Some(Value::from(CONTENT_BLANK)),
-                Some(next @ Value::Object(_)) => c = next.clone(),
+                // A source edited live since: the duplicate copied its content as it was before
+                // (a duplicate of a page with a package carries the package itself).
+                Some(next @ Value::Object(_)) if !crate::content::is_package(next) => c = next.clone(),
                 // The source's base content: copy it.
                 _ => return Some(c),
             }
@@ -152,6 +158,9 @@ impl PageSource for LivePages<'_> {
     fn create(&self, doc: &mut Document, state: &PageState) -> Result<ObjRef, OrganizeError> {
         match self.content(state.id.as_str()) {
             Some(Value::String(s)) if s == CONTENT_BLANK => pdfcraft_organize::BlankPages.create(doc, state),
+            // A content package: a blank page now, its package installed by the live session
+            // (lane PO) or the worker ([`crate::install_packages`]).
+            Some(v) if crate::content::is_package(&v) => pdfcraft_organize::BlankPages.create(doc, state),
             Some(Value::Object(m)) if m.len() == 1 && m.get(CONTENT_DUP).and_then(Value::as_str).is_some() => {
                 let src = m.get(CONTENT_DUP).and_then(Value::as_str).and_then(PageId::parse);
                 let found = src.as_ref().and_then(|s| pdfcraft_organize::page_by_id(doc, s));
@@ -242,6 +251,13 @@ fn land_annots(doc: &mut Document, snap: &Snapshot, ids: &[String], live: &HashM
             out.skipped += 1;
             continue;
         };
+        // A link to a tombstoned page is written with no destination (ruling 4): an id no page
+        // carries, so the upsert drops `/Dest` and `/A`. Restore lands it again with its page.
+        if let Some(annot::LinkProps::Page { page: target, .. }) = &mut props.link
+            && snap.is_deleted(RootName::Pages, target)
+        {
+            target.clear();
+        }
         let existing = match known {
             Some(r) => Some(r),
             None if props.sub == "Widget" => match make_widget(doc, e, page, &props, refs) {
