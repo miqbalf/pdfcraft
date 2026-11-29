@@ -26,6 +26,7 @@ pub const SAVE_BY_SERVICE: &str = "the document service saves this file while it
 
 /// How often the page renews the ticket (craft_office `editor.js` `REFRESH_MS`, the worker's
 /// `TICKET_REFRESH_SECS`): a ticket lives 600 s.
+#[cfg(test)]
 pub const RENEW_EVERY_MS: f64 = 480_000.0;
 /// A ticket this old has expired: no renewal came.
 pub const TICKET_LIFE_MS: f64 = 600_000.0;

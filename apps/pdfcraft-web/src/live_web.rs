@@ -32,6 +32,9 @@ use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, Li
 use crate::live_link::Linked;
 use crate::live_ticket::{self as lt, Joining, Next};
 
+/// A started link and its document, or why not and whether the file is unusable.
+type Started = Result<(PdfLive<Handover<WebHub>>, DocId), (String, bool)>;
+
 /// Told when the page speaks a newer live protocol than this build.
 const NEWER_TEXT: &str = "This file is being edited with a newer PdfCraft. Update to join.";
 /// Told when the page's `live` message was refused.
@@ -148,7 +151,7 @@ impl WebLive {
     fn open(&mut self, app: &mut PdfCraftApp, message: &LiveMessage, bytes: Vec<u8>) {
         let access = lt::ticket_access(message.ticket());
         let uid = lt::ticket_uid(message.ticket()).unwrap_or_else(|| "user".to_owned());
-        let started = (|| -> Result<(PdfLive<Handover<WebHub>>, DocId), (String, bool)> {
+        let started = (|| -> Started {
             relay_on_page_host(&message.relay_url).map_err(|e| (e, false))?;
             let blobs = blob_routes(&message.file_url, &message.room, message.ticket()).map_err(|e| (e, false))?;
             let schema = pdfcraft_live::schema();
