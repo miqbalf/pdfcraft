@@ -48,6 +48,8 @@ pdfcraft-model = { workspace = true }
 pdfcraft-xfa = { workspace = true }
 # The sweep feeds hostile live field props and values (PB2) to pdfcraft-forms.
 pdfcraft-forms = { workspace = true }
+# The sweep lands hostile live peer entries and presence (PC) through pdfcraft-live.
+pdfcraft-live = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }

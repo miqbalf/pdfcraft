@@ -890,3 +890,57 @@ fn live_field_props_and_values_survive_hostile_input() {
     }
     assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }
+
+/// Live peer input (PC): another editor's shared entries reach the engine through
+/// `pdfcraft_live::land`, and its caret through `Presence::from_payload`. Every zoo value, as a
+/// whole entry and as each key of each entry of each root, and as a new entry, is landed into the
+/// form fixture with no panic; every zoo value read as presence is refused or capped.
+#[test]
+fn live_peer_entries_and_presence_survive_hostile_input() {
+    use pdfcraft_live::{Presence, Refs, RootName, land_all, snapshot};
+
+    let bytes = Arc::new(form_pdf());
+    let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+    let good = snapshot(&open());
+    let mut failures = Vec::new();
+    let mut try_land = |snap: &pdfcraft_live::Snapshot, what: &str| {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut d = open();
+            let _ = land_all(&mut d, snap, &mut Refs::default());
+        }));
+        if r.is_err() {
+            failures.push(format!("panic landing {what}"));
+        }
+    };
+    for bad in zoo() {
+        let short = bad.to_string().chars().take(120).collect::<String>();
+        for root in RootName::ALL {
+            let ids: Vec<String> = good.root(root).keys().cloned().collect();
+            for id in &ids {
+                let keys: Vec<String> = good.root(root)[id].keys().cloned().collect();
+                for key in keys {
+                    let mut snap = good.clone();
+                    snap.root_mut(root).get_mut(id).expect("entry").insert(key.clone(), bad.clone());
+                    try_land(&snap, &format!("{root:?}/{id}/{key} = {short}"));
+                }
+            }
+            let mut snap = good.clone();
+            let mut entry = pdfcraft_live::Entry::new();
+            if let Some(obj) = bad.as_object() {
+                entry.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+            } else {
+                entry.insert("v".into(), bad.clone());
+            }
+            snap.root_mut(root).insert("100000001".into(), entry);
+            try_land(&snap, &format!("new {root:?} entry {short}"));
+        }
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let _ = Presence::from_payload(&bad);
+            let _ = Presence::from_payload(&json!({ "page": bad.clone(), "at": bad.clone(), "annot": bad.clone(), "editing": bad.clone() }));
+        }));
+        if r.is_err() {
+            failures.push(format!("panic on presence {short}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}

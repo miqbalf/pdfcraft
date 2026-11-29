@@ -147,6 +147,14 @@ impl<H: Hub> PdfLive<H> {
         self.refresh_hook(session);
     }
 
+    /// Rebuild the engine's shared part from the replica (no undo step).
+    pub fn resync(&mut self, session: &mut Session) {
+        let mut app = PdfApp { session, map: &mut self.map };
+        if let Err(e) = craft_live::LiveApp::resync(&mut app, self.core.live().doc()) {
+            log::warn!("pdfcraft-live: a resync failed: {e}");
+        }
+    }
+
     fn queue_echo(&mut self) {
         let echo = std::mem::take(&mut self.map.echo);
         if !echo.is_empty() {
