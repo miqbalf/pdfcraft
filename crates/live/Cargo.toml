@@ -12,7 +12,7 @@ workspace = true
 # An in-memory relay so tests can join a real session with no server (dev use only).
 test-util = ["craft-live/test-util"]
 # The native socket hub, for the desktop app's live sessions (lane PF).
-native-hub = ["craft-collab/native-hub"]
+native-hub = ["craft-collab/native-hub", "dep:tokio", "dep:ureq"]
 
 [dependencies]
 pdfcraft-cos = { workspace = true }
@@ -28,6 +28,17 @@ craft-live = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# The desktop session file: the base file's checksum and the ticket's claims (both already in
+# Cargo.lock, MIT OR Apache-2.0).
+sha2 = "0.11"
+base64 = "0.23"
+# The desktop hub's background connect and the blob store over native HTTP (feature `native-hub`;
+# both already in Cargo.lock, ureq with pdfcraft-cli's features).
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"], optional = true }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"], optional = true }
 
 [dev-dependencies]
 craft-live = { workspace = true, features = ["test-util"] }
+# The relay tests (feature `native-hub`) sign tickets as the server does.
+hmac = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

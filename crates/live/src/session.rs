@@ -213,6 +213,23 @@ impl<H: Hub> PdfLive<H> {
         self.core.queue().push(PdfEdit::DeletePages(ids));
     }
 
+    /// Delete the pages at 0-based `pages` of the engine's document, by their live ids, as
+    /// [`PdfLive::delete_pages`] does. Numbers past the end are left out.
+    pub fn delete_page_numbers(&mut self, session: &Session, pages: &[usize]) {
+        let Some(cos) = session.live_cos(self.map.doc) else { return };
+        let refs = crate::read::page_refs(cos);
+        let ids: Vec<String> = pages.iter().filter_map(|p| refs.get(*p).map(|(_, id)| id.clone())).collect();
+        if !ids.is_empty() {
+            self.delete_pages(ids);
+        }
+    }
+
+    /// The document this session shares.
+    #[must_use]
+    pub fn doc(&self) -> DocId {
+        self.map.doc
+    }
+
     /// Tell the others where this editor is (held to five a second).
     pub fn send_presence(&mut self, presence: &Presence) {
         self.core.send_presence(presence.to_payload());
