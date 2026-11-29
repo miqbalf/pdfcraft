@@ -306,7 +306,7 @@ pub(crate) fn plan(ctx: &mut Ctx<'_>, local: &Local) -> Result<Plan, String> {
             ids.map.entry(root).or_default().insert(id.clone(), new);
         }
     }
-    let content = new_page_content(&b, &a, &local.edit, &ids)?;
+    let content = new_page_content(&b, &a, &local.edit, &ids, ctx.replica)?;
     let mut out = Out { plan: &mut plan, replica: ctx.replica, puts: BTreeMap::new(), keys: BTreeMap::new() };
     for root in &roots {
         diff_root(&mut out, *root, &b, &a, &ids, ctx.uid, &content);
@@ -318,7 +318,7 @@ pub(crate) fn plan(ctx: &mut Ctx<'_>, local: &Local) -> Result<Plan, String> {
 
 /// The content of each new page: blank, or a duplicate of its source; any other new page brings
 /// content of its own, which lane PO carries.
-fn new_page_content(b: &Snapshot, a: &Snapshot, edit: &Edit, ids: &Ids) -> Result<HashMap<String, Value>, String> {
+fn new_page_content(b: &Snapshot, a: &Snapshot, edit: &Edit, ids: &Ids, replica: &Snapshot) -> Result<HashMap<String, Value>, String> {
     let new: Vec<String> = ordered(&a.pages, POS, |_| true).into_iter().filter(|id| !b.pages.contains_key(id)).collect();
     if new.is_empty() {
         return Ok(HashMap::new());
@@ -337,8 +337,14 @@ fn new_page_content(b: &Snapshot, a: &Snapshot, edit: &Edit, ids: &Ids) -> Resul
             src.dedup();
             for (id, s) in new.iter().zip(src) {
                 let Some(source) = before.get(s) else { return Err(CONTENT_IN_PO_TEXT.to_owned()) };
-                // The source by its shared id (it may be a page minted earlier in this batch).
-                out.insert(ids.of(RootName::Pages, id), json!({ CONTENT_DUP: ids.of(RootName::Pages, source) }));
+                // The source by its shared id (it may be a page minted earlier in this batch). A
+                // source edited live lends its package itself, so the copy keeps that content.
+                let src = ids.of(RootName::Pages, source);
+                let value = match replica.pages.get(&src).and_then(|e| e.get(CONTENT)) {
+                    Some(p) if crate::content::is_package(p) => p.clone(),
+                    _ => json!({ CONTENT_DUP: src }),
+                };
+                out.insert(ids.of(RootName::Pages, id), value);
             }
         }
         _ => return Err(CONTENT_IN_PO_TEXT.to_owned()),

@@ -128,7 +128,8 @@ fn page_state(id: &str, e: &Entry) -> Option<PageState> {
 }
 
 /// Pages made live: a blank page, or a duplicate of a page's base content (annotations come
-/// from the `annots` root). Content packages are lane PO's.
+/// from the `annots` root). A page with a content package starts blank; the package is
+/// installed afterwards ([`crate::content`]).
 struct LivePages<'a> {
     snap: &'a Snapshot,
 }
@@ -142,7 +143,9 @@ impl LivePages<'_> {
             let Some(src) = c.get(CONTENT_DUP).and_then(Value::as_str) else { return Some(c) };
             match self.snap.pages.get(src).and_then(|e| e.get(CONTENT)) {
                 Some(Value::String(s)) if s == CONTENT_BLANK => return Some(Value::from(CONTENT_BLANK)),
-                Some(next @ Value::Object(_)) => c = next.clone(),
+                // A source edited live since: the duplicate copied its content as it was before
+                // (a duplicate of a page with a package carries the package itself).
+                Some(next @ Value::Object(_)) if !crate::content::is_package(next) => c = next.clone(),
                 // The source's base content: copy it.
                 _ => return Some(c),
             }
@@ -155,6 +158,9 @@ impl PageSource for LivePages<'_> {
     fn create(&self, doc: &mut Document, state: &PageState) -> Result<ObjRef, OrganizeError> {
         match self.content(state.id.as_str()) {
             Some(Value::String(s)) if s == CONTENT_BLANK => pdfcraft_organize::BlankPages.create(doc, state),
+            // A content package: a blank page now, its package installed by the live session
+            // (lane PO) or the worker ([`crate::install_packages`]).
+            Some(v) if crate::content::is_package(&v) => pdfcraft_organize::BlankPages.create(doc, state),
             Some(Value::Object(m)) if m.len() == 1 && m.get(CONTENT_DUP).and_then(Value::as_str).is_some() => {
                 let src = m.get(CONTENT_DUP).and_then(Value::as_str).and_then(PageId::parse);
                 let found = src.as_ref().and_then(|s| pdfcraft_organize::page_by_id(doc, s));

@@ -13,6 +13,8 @@ workspace = true
 test-util = ["craft-live/test-util"]
 # The native socket hub, for the desktop app's live sessions (lane PF).
 native-hub = ["craft-collab/native-hub"]
+# K3's blob routes over native HTTP for the desktop app (`blob::HttpBlobs`, lane PF).
+blob-http = ["dep:ureq"]
 
 [dependencies]
 pdfcraft-cos = { workspace = true }
@@ -29,5 +31,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"], optional = true }
+
+# The browser's blob client (`blob::WebBlobs`): K3's routes over the page's fetch.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Headers", "Request", "RequestCredentials", "RequestInit", "Response", "Window"] }
+
 [dev-dependencies]
 craft-live = { workspace = true, features = ["test-util"] }
+# Content edits are checked by rendering every page on every peer.
+pdfcraft-render = { workspace = true }

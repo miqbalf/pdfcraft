@@ -3,8 +3,8 @@
 //! One yrs document per room holds the pinned base file's keyed state (pages, annotations, field
 //! values, form design, bookmarks and document information) and what peers changed since. Page
 //! content never goes in it: a page's content is `"base"` (as in the pinned file), `"blank"` (a
-//! page inserted live) or `{"dup": <page id>}` (a duplicate), and content packages arrive with
-//! lane PO.
+//! page inserted live), `{"dup": <page id>}` (a duplicate) or a content package
+//! `{rev, sha256, size, inline?}` ([`content`], lane PO).
 //!
 //! - [`schema`]: the roots and keys, [`schema()`], the size limits, id minting.
 //! - [`read`]: an object graph as a [`Snapshot`] (the seed, and both sides of a local edit).
@@ -13,11 +13,15 @@
 //! - [`doc`]: [`PdfDoc`], the `craft-collab` replica.
 //! - [`gate`]: what runs while live, and why the rest is greyed out.
 //! - [`undo`], [`tomb`], [`presence`]: per-user undo, Restore and its notices, carets.
+//! - [`content`], [`blob`]: page content edits under page locks, packages inline or as blobs,
+//!   content undo (lane PO).
 //! - [`PdfLive`]: the session a host (web, desktop) drives.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 mod app;
+pub mod blob;
+pub mod content;
 pub mod doc;
 pub mod gate;
 pub mod kind;
@@ -31,6 +35,8 @@ pub mod session;
 pub mod tomb;
 pub mod undo;
 
+pub use blob::{BlobClient, BlobDone, BlobError, BlobRoutes, MemBlobClient, MemBlobs};
+pub use content::{Editing, Package, PageContent, install_packages};
 pub use doc::{PdfChange, PdfDoc, Write};
 pub use gate::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, SIGNED_TEXT, gate};
 pub use kind::{Pdf, PdfCaret, PdfEdit, PdfPos};

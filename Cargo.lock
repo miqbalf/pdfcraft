@@ -5433,6 +5433,7 @@ version = "0.21.1"
 dependencies = [
  "craft-collab",
  "craft-live",
+ "js-sys",
  "log",
  "pdfcraft-annot",
  "pdfcraft-cos",
@@ -5440,8 +5441,13 @@ dependencies = [
  "pdfcraft-forms",
  "pdfcraft-model",
  "pdfcraft-organize",
+ "pdfcraft-render",
  "serde",
  "serde_json",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -5519,8 +5525,8 @@ dependencies = [
  "pdfcraft-content",
  "pdfcraft-cos",
  "pdfcraft-oracle",
- "proptest",
  "pdfcraft-render",
+ "proptest",
  "sha2 0.11.1",
  "thiserror 2.0.21",
 ]

@@ -1044,3 +1044,46 @@ fn page_content_packages_survive_hostile_input() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// A page's `content` from a peer (lane PO): every zoo value, whole or as each key of a content
+/// package (and inline bytes that are no PDF), is read and installed (the worker's save) with no
+/// panic; a package that does not match its name is never installed.
+#[test]
+fn live_page_content_values_survive_hostile_input() {
+    use pdfcraft_live::{PageContent, Refs, install_packages, land_all, snapshot};
+
+    let bytes = Arc::new(form_pdf());
+    let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+    let good = snapshot(&open());
+    let page = good.pages.keys().next().cloned().expect("a page");
+    let sha = "a".repeat(64);
+    let mut values = Vec::new();
+    for bad in zoo() {
+        values.push(bad.clone());
+        for key in ["rev", "sha256", "size", "inline", "dup"] {
+            let mut m = serde_json::json!({ "rev": 1, "sha256": sha, "size": 3, "inline": "AQID" });
+            m[key] = bad.clone();
+            values.push(m);
+        }
+    }
+    let mut failures = Vec::new();
+    for v in values {
+        let short = v.to_string().chars().take(120).collect::<String>();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut snap = good.clone();
+            snap.pages.get_mut(&page).expect("page").insert("content".into(), v.clone());
+            let _ = PageContent::of(&snap.pages[&page]);
+            let mut d = open();
+            let _ = land_all(&mut d, &snap, &mut Refs::default());
+            let before = d.modified_objects();
+            let _ = install_packages(&mut d, &snap, &mut |_| Some(vec![1, 2, 3]));
+            before == d.modified_objects()
+        }));
+        match r {
+            Err(_) => failures.push(format!("panic on {short}")),
+            Ok(false) => failures.push(format!("a package that does not match its name was installed: {short}")),
+            Ok(true) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}

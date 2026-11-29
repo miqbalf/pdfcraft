@@ -45,6 +45,8 @@ pub enum PdfEdit {
     DeletePages(Vec<String>),
     /// Rectangles a redraw moved (a hand-made props echo): written once, with no undo step.
     Echo(Vec<(String, [f64; 4])>),
+    /// A content edit's writes, under its page locks (lane PO, [`crate::content`]).
+    Publish(Box<crate::content::Publish>),
 }
 
 /// Another editor's caret as the mapping keeps it: what it sent, and its page's index now.
