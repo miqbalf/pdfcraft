@@ -18,9 +18,12 @@
 //!   with the engine's `Session::save_bytes`: always an incremental update, so the base, and each
 //!   earlier save, is a byte prefix of the next. Nothing changed: nothing is appended.
 //! - **blobs:** a package that is not in the replica inline is fetched as soon as the room holds
-//!   it. Until every package of the room's state is here the worker reports the room unchanged,
-//!   so no save starts for it; a save that still finds one missing writes the last complete state
-//!   instead, never a page without its content. A failed fetch is tried again with backoff.
+//!   it. A missing package holds back only the page that needs it: every other change saves on
+//!   time, and that page keeps the content it had in the file as last written (blank for a page
+//!   the file never had) until the package is here; the save after that writes it. The editors
+//!   get a notice naming the page that waits, and another when it arrived. A failed fetch is
+//!   tried again with backoff. (craft-live-worker at the pinned rev announces `saved` at the
+//!   checkpoint's sequence; the notice is what says that one page is not in the file yet.)
 //!
 //! Tickets, tokens and secrets are never logged.
 
@@ -32,6 +35,7 @@ use craft_collab::{Hub, Replica};
 use craft_live::{Access, LiveEditing, SERVICE_UID, uid_of};
 use craft_live_worker::{DocumentService, ENDED_KIND, LiveDocument, NOTICE_KIND, Secret};
 use pdfcraft_engine::{DocId, EditError, RemoteScope, Session};
+use pdfcraft_live::schema::{CONTENT, CONTENT_BLANK};
 use pdfcraft_live::{MAX_SEED_BYTES, PageContent, Pdf, PdfDoc, PdfLive, Refs, Snapshot, install_packages, land_all};
 use pdfcraft_organize::pagepack::{self, MAX_PACKAGE_BYTES};
 use serde_json::{Value, json};
@@ -56,6 +60,30 @@ pub fn too_large_text(n: usize, cap: usize) -> String {
         n.div_ceil(1024),
         cap / 1024
     )
+}
+
+/// The page numbers (1-based) whose new content has not reached the worker: told to the editors.
+#[must_use]
+pub fn waiting_text(pages: &[usize]) -> String {
+    let p = page_list(pages);
+    format!(
+        "The new content of {p} hasn't reached the document service yet, so the file keeps its earlier version of {p}. Everything else is being saved. Keep this window open until it arrives."
+    )
+}
+
+/// The waiting pages arrived: their content is in the next save.
+#[must_use]
+pub fn arrived_text(pages: &[usize]) -> String {
+    format!("The new content of {} reached the document service and is saved with the next save.", page_list(pages))
+}
+
+fn page_list(pages: &[usize]) -> String {
+    let n: Vec<String> = pages.iter().map(ToString::to_string).collect();
+    match n.as_slice() {
+        [one] => format!("page {one}"),
+        [rest @ .., last] => format!("pages {} and {last}", rest.join(", ")),
+        [] => "a page".to_owned(),
+    }
 }
 
 /// The app's blob route, under the Nextcloud URL (K3): `GET …/<room>/<sha256>`.
@@ -250,18 +278,54 @@ struct Plan {
     installs: BTreeMap<String, String>,
 }
 
-/// The plan for `snap`, and the packages it needs (deleted pages' too, so a Restore has them).
-fn plan_of(snap: &Snapshot) -> (Plan, Vec<Package>) {
-    let mut plan = Plan { snap: snap.clone(), installs: BTreeMap::new() };
+/// The package each page of `snap` carries, by page id, and the packages that needs (deleted
+/// pages' too, so a Restore has them).
+fn packages_of(snap: &Snapshot) -> (BTreeMap<String, String>, Vec<Package>) {
+    let mut installs = BTreeMap::new();
     let mut needed: Vec<Package> = Vec::new();
     for (id, e) in &snap.pages {
         let Some(p) = package_of(e) else { continue };
-        plan.installs.insert(id.clone(), p.sha256.clone());
+        installs.insert(id.clone(), p.sha256.clone());
         if !needed.iter().any(|n| n.sha256 == p.sha256) {
             needed.push(p);
         }
     }
-    (plan, needed)
+    (installs, needed)
+}
+
+/// The plan for `snap`, and the packages it needs.
+fn plan_of(snap: &Snapshot) -> (Plan, Vec<Package>) {
+    let (installs, needed) = packages_of(snap);
+    (Plan { snap: snap.clone(), installs }, needed)
+}
+
+/// The pages of `installs` whose package is one of `missing`.
+fn pages_missing(installs: &BTreeMap<String, String>, missing: &[String]) -> BTreeSet<String> {
+    installs.iter().filter(|(_, sha)| missing.contains(sha)).map(|(id, _)| id.clone()).collect()
+}
+
+/// `snap` with each page of `pages` holding the content it has in `last` (the state the file was
+/// last written from), or blank for a page that file never had: what a save writes while those
+/// pages' packages are not here. Everything else is as in `snap`.
+fn held_back(snap: &Snapshot, pages: &BTreeSet<String>, last: &Snapshot) -> Snapshot {
+    let mut out = snap.clone();
+    for id in pages {
+        let Some(e) = out.pages.get_mut(id) else { continue };
+        match last.pages.get(id) {
+            Some(l) => match l.get(CONTENT) {
+                Some(c) => {
+                    e.insert(CONTENT.to_owned(), c.clone());
+                }
+                None => {
+                    e.remove(CONTENT);
+                }
+            },
+            None => {
+                e.insert(CONTENT.to_owned(), Value::from(CONTENT_BLANK));
+            }
+        }
+    }
+    out
 }
 
 // ---- the service -----------------------------------------------------------------------------
@@ -290,6 +354,8 @@ pub struct PdfWorkerDoc<H: Hub> {
     doc: DocId,
     /// The room id as the app and the blob store know it (no `doc:` prefix); never a ticket.
     room: String,
+    /// The room as the hub names it (with its `doc:` prefix), for notices.
+    doc_id: String,
     /// The pinned base.
     base: Arc<Vec<u8>>,
     blobs: Mutex<Blobs>,
@@ -298,13 +364,17 @@ pub struct PdfWorkerDoc<H: Hub> {
     last: Mutex<Saved>,
 }
 
-/// What the room is seen as holding: the newest shared state read, and the newest one whose
-/// packages are all held (what [`LiveDocument::snapshot`] reports).
+/// What the room is seen as holding: the newest shared state read, and that state with each page
+/// whose package is not here holding its content as last written (what
+/// [`LiveDocument::snapshot`] reports, and what a save writes).
 struct View {
     key: (u64, u64),
     latest: Arc<Snapshot>,
-    ready: Arc<Snapshot>,
-    waiting: bool,
+    shown: Arc<Snapshot>,
+    /// The packages still missing (sha256).
+    missing: Vec<String>,
+    /// The live pages the editors were told wait for their content.
+    told: BTreeSet<String>,
 }
 
 struct Saved {
@@ -401,9 +471,10 @@ impl DocumentService for PdfService {
             session,
             doc,
             room: room.strip_prefix("doc:").unwrap_or(room).to_owned(),
+            doc_id: room.to_owned(),
             base: base.clone(),
             blobs: Mutex::new(blobs),
-            view: View { key: (0, 0), latest: seed.clone(), ready: seed, waiting: false },
+            view: View { key: (0, 0), latest: seed.clone(), shown: seed, missing: Vec::new(), told: BTreeSet::new() },
             last: Mutex::new(Saved { plan, bytes: base }),
         })
     }
@@ -420,8 +491,9 @@ impl DocumentService for PdfService {
 }
 
 impl<H: Hub> PdfWorkerDoc<H> {
-    /// Read the room's state when it moved, and fetch the packages it needs; the state becomes
-    /// the one reported once they are all here.
+    /// Read the room's state when it moved, and fetch the packages it needs. A page whose package
+    /// is still missing keeps its content as last written in the state reported, and the editors
+    /// are told it waits; every other change shows at once.
     fn refresh(&mut self) {
         let generation = self.session.get(self.doc).map_or(0, pdfcraft_engine::Document::edit_generation);
         let key = (self.live.core().newest_seq(), generation);
@@ -431,35 +503,68 @@ impl<H: Hub> PdfWorkerDoc<H> {
             if now != *self.view.latest {
                 self.view.latest = Arc::new(now);
             }
-        } else if !self.view.waiting {
+        } else if self.view.missing.is_empty() {
             return;
         }
-        if Arc::ptr_eq(&self.view.latest, &self.view.ready) {
-            self.view.waiting = false;
-            return;
-        }
-        let (plan, needed) = plan_of(&self.view.latest);
+        let (installs, needed) = packages_of(&self.view.latest);
         let mut blobs = lock(&self.blobs);
         let missing = blobs.ensure(&self.room, &needed, false);
+        let waiting = pages_missing(&installs, &missing);
+        let shown =
+            if waiting.is_empty() { self.view.latest.clone() } else { Arc::new(held_back(&self.view.latest, &waiting, &lock(&self.last).plan.snap)) };
+        // The same content keeps its identity, so the loop sees no change.
+        if !Arc::ptr_eq(&shown, &self.view.shown) && *shown != *self.view.shown {
+            self.view.shown = shown;
+        }
         if missing.is_empty() {
-            if *self.view.latest == *self.view.ready {
-                self.view.latest = self.view.ready.clone();
-            } else {
-                self.view.ready = self.view.latest.clone();
+            if !self.view.missing.is_empty() {
+                log::info!("live-worker: doc:{}: the page content arrived; it is saved with the next save", self.room);
             }
-            if self.view.waiting {
-                log::info!("live-worker: doc:{}: the page content arrived; saving goes on", self.room);
-            }
-            self.view.waiting = false;
             // Only the packages the room or the file still use are kept.
-            let mut keep: BTreeSet<String> = plan.installs.into_values().collect();
+            let mut keep: BTreeSet<String> = installs.into_values().collect();
             keep.extend(lock(&self.last).plan.installs.values().cloned());
             blobs.keep_only(&keep);
-        } else {
-            if !self.view.waiting {
-                log::warn!("live-worker: doc:{}: waiting for the content of {} page package(s); saving waits for it", self.room, missing.len());
-            }
-            self.view.waiting = true;
+        } else if missing != self.view.missing {
+            log::warn!(
+                "live-worker: doc:{}: waiting for the content of {} page package(s); those pages keep their saved content, everything else saves",
+                self.room,
+                missing.len()
+            );
+        }
+        drop(blobs);
+        self.view.missing = missing;
+        self.tell_waiting(&waiting);
+    }
+
+    /// Tell the editors which live pages started waiting for their content, and which arrived.
+    fn tell_waiting(&mut self, waiting: &BTreeSet<String>) {
+        if waiting.is_empty() && self.view.told.is_empty() {
+            return;
+        }
+        let order = self.view.latest.page_order();
+        let number = |ids: &BTreeSet<String>| -> Vec<usize> {
+            let mut n: Vec<usize> = ids.iter().filter_map(|id| order.iter().position(|o| o == id)).map(|i| i + 1).collect();
+            n.sort_unstable();
+            n
+        };
+        let now: BTreeSet<String> = waiting.iter().filter(|id| order.contains(id)).cloned().collect();
+        // A told page that left the order still waiting (deleted) did not arrive.
+        let arrived: BTreeSet<String> = self.view.told.iter().filter(|id| !waiting.contains(*id)).cloned().collect();
+        let arrived = number(&arrived);
+        if !arrived.is_empty() {
+            self.tell(&arrived_text(&arrived));
+        }
+        if now.iter().any(|id| !self.view.told.contains(id)) {
+            self.tell(&waiting_text(&number(&now)));
+        }
+        self.view.told = now;
+    }
+
+    /// A `notice` for every editor in the room.
+    fn tell(&mut self, text: &str) {
+        let msg = craft_collab::ClientMsg::Ephemeral { doc: self.doc_id.clone(), kind: NOTICE_KIND.to_owned(), payload: json!({ "text": text }) };
+        if let Err(e) = self.live.core_mut().hub_mut().send(msg) {
+            log::warn!("live-worker: doc:{}: a notice did not go out: {e}", self.room);
         }
     }
 
@@ -506,7 +611,8 @@ fn append(prev: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Res
 
 impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
     type Kind = Pdf;
-    /// The room's shared state whose page packages are all here.
+    /// The room's shared state, each page whose package is not here holding its content as last
+    /// written.
     type Snapshot = Arc<Snapshot>;
 
     fn live(&self) -> &LiveEditing<H, Pdf> {
@@ -524,7 +630,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
-        self.view.ready.clone()
+        self.view.shown.clone()
     }
 
     fn unchanged(&self, a: &Arc<Snapshot>, b: &Arc<Snapshot>) -> bool {
@@ -536,8 +642,9 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
     }
 
     /// The checkpoint's state landed on the base and written as an incremental update of the
-    /// file as last saved. A package that is still not here makes it write the last complete
-    /// state instead (never a page without its content); the rest follows once it arrives.
+    /// file as last saved. A page whose package is still not here keeps the content it had in
+    /// that file (never a page without its content); everything else is written now, and that
+    /// page follows in the save after its package arrives.
     fn save(&self, state: &[u8], name: &str) -> Result<Vec<u8>, String> {
         if !is_pdf(name) {
             return Err(format!("only .pdf files are edited live here, not {name}"));
@@ -547,16 +654,17 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         let (mut plan, needed) = plan_of(&snap);
         let missing = blobs.ensure(&self.room, &needed, true);
         if !missing.is_empty() {
+            let waiting = pages_missing(&plan.installs, &missing);
             log::warn!(
-                "live-worker: doc:{}: {} page package(s) are not here; writing the last complete state, the rest follows once they arrive",
+                "live-worker: doc:{}: {} page(s) wait for their content; they keep their saved content in this save, the rest is written",
                 self.room,
-                missing.len()
+                waiting.len()
             );
-            let (ready, needed) = plan_of(&self.view.ready);
+            let (held, needed) = plan_of(&held_back(&snap, &waiting, &lock(&self.last).plan.snap));
             if !blobs.ensure(&self.room, &needed, true).is_empty() {
                 return Err("page content could not be fetched".into());
             }
-            plan = ready;
+            plan = held;
         }
         let mut last = lock(&self.last);
         if last.plan == plan {

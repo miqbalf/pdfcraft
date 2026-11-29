@@ -387,8 +387,38 @@ fn a_page_inserted_with_a_package_is_made_and_filled() {
     assert!(page_text(&bytes, &id).contains("Edited 1"));
 }
 
+/// A raw peer ("bob") in `room`, seeded from `base`, caught up.
+fn raw_peer(relay: &MemRelay, room: &str, base: &[u8], mut settle: impl FnMut()) -> craft_collab::Live<MemHub, PdfDoc> {
+    let seed = snapshot(&pdfcraft_cos::Document::open(Arc::new(base.to_vec())).expect("opens"));
+    let mut bob: craft_collab::Live<MemHub, PdfDoc> = craft_collab::Live::with_replica(relay.connect("bob", "Bob", true), room);
+    bob.seed(&seed).expect("seeds");
+    for _ in 0..32 {
+        bob.pump();
+        settle();
+        if bob.ready_to_type() {
+            break;
+        }
+    }
+    assert!(bob.ready_to_type(), "bob joined");
+    bob
+}
+
+/// Bob publishes `pkg` as page `page`'s content through the blob store (not inline).
+fn publish_blob(bob: &mut craft_collab::Live<MemHub, PdfDoc>, page: &str, pkg: &[u8]) {
+    let write = Write::Key { root: RootName::Pages, id: page.to_owned(), key: "content".into(), value: content_of(pkg, false) };
+    bob.edit(|d| d.write(&[write])).expect("bob writes");
+    bob.pump();
+}
+
+fn texts(notices: &[pdfcraft_live::Notice]) -> Vec<String> {
+    notices.iter().map(|n| n.text.clone()).collect()
+}
+
+/// FX2 (PX F4b): a missing blob holds back only the page that needs it. An unrelated comment
+/// still changes the room and is written; the page keeps its saved content; the editors are told
+/// which page waits; once the blob is here the next save writes the page.
 #[test]
-fn a_blob_fetch_failure_delays_the_save_with_no_partial_write() {
+fn a_missing_blob_holds_back_only_its_page() {
     let pkg = edited_package();
     let blobs = Arc::new(FakeBlobs::default());
     blobs.put(&pkg);
@@ -397,43 +427,68 @@ fn a_blob_fetch_failure_delays_the_save_with_no_partial_write() {
     rig.edit(note(1, 40.0, "before"));
     let saved = rig.saved();
 
-    // Another peer publishes a content package through the blob store.
-    let seed = snapshot(&pdfcraft_cos::Document::open(Arc::new(rig.base.clone())).expect("opens"));
-    let mut bob: craft_collab::Live<MemHub, PdfDoc> = craft_collab::Live::with_replica(rig.relay.connect("bob", "Bob", true), ROOM);
-    bob.seed(&seed).expect("seeds");
-    for _ in 0..32 {
-        bob.pump();
-        rig.settle();
-        if bob.ready_to_type() {
-            break;
-        }
-    }
-    let before = rig.worker.snapshot();
+    let (relay, base_bytes) = (rig.relay.clone(), rig.base.clone());
+    let mut bob = raw_peer(&relay, ROOM, &base_bytes, || rig.settle());
     // The store fails until told otherwise.
     blobs.fail.store(usize::MAX / 2, Ordering::SeqCst);
-    let write = Write::Key { root: RootName::Pages, id: page.clone(), key: "content".into(), value: content_of(&pkg, false) };
-    bob.edit(|d| d.write(&[write])).expect("bob writes");
-    bob.pump();
+    publish_blob(&mut bob, &page, &pkg);
     rig.settle();
     assert!(rig.shared().pages[&page]["content"].is_object(), "the worker's replica has the package");
     assert!(blobs.calls.load(Ordering::SeqCst) >= 1, "the worker asked for the blob");
-    assert!(rig.worker.unchanged(&rig.worker.snapshot(), &before), "while the blob is missing the room reads unchanged");
+    let told = texts(&rig.editor.live.take_notices());
+    assert!(told.contains(&service::waiting_text(&[1])), "the editors are told page 1 waits: {told:?}");
 
-    // A save that comes all the same writes the last complete state, not a page without content.
+    // An unrelated comment changes the room at once and is written on time.
+    let before = rig.worker.snapshot();
+    rig.edit(note(1, 80.0, "unrelated"));
+    assert!(!rig.worker.unchanged(&rig.worker.snapshot(), &before), "the comment is a change while the blob is missing");
     let state = rig.checkpoint();
     let partial = rig.save(&state);
-    assert!(partial.starts_with(&saved));
-    assert!(page_text(&partial, &page).contains("Page 1"), "the page keeps its content until the package is here");
+    assert!(partial.len() > saved.len() && partial.starts_with(&saved), "an incremental save");
+    let file = reopened(&partial);
+    assert!(file.annots.values().any(|e| e.get("contents") == Some(&json!("unrelated"))), "the unrelated comment is in the file");
+    assert!(page_text(&partial, &page).contains("Page 1"), "the page keeps its saved content until the package is here");
+    let shown = rig.worker.snapshot();
+    assert!(shown.annots.values().any(|e| e.get("contents") == Some(&json!("unrelated"))));
+    assert_ne!(shown.pages[&page].get("content"), rig.shared().pages[&page].get("content"), "the page reads as last saved");
 
-    // The store answers again: the room changes, and the save carries the content.
+    // The store answers again: the page changes, the editors are told, and the save carries it.
     blobs.fail.store(0, Ordering::SeqCst);
+    let held = rig.worker.snapshot();
     for _ in 0..4 {
         rig.worker.pump();
     }
-    assert!(!rig.worker.unchanged(&rig.worker.snapshot(), &before), "the change shows once the blob is here");
+    rig.settle();
+    assert!(!rig.worker.unchanged(&rig.worker.snapshot(), &held), "the page's content shows once the blob is here");
+    let told = texts(&rig.editor.live.take_notices());
+    assert!(told.contains(&service::arrived_text(&[1])), "the editors are told page 1 arrived: {told:?}");
+    let state = rig.checkpoint();
     let done = rig.save(&state);
     assert!(done.starts_with(&partial), "still incremental");
-    assert!(page_text(&done, &page).contains("Edited 1"));
+    assert!(page_text(&done, &page).contains("Edited 1"), "the page lands at the next save");
+    assert!(reopened(&done).annots.values().any(|e| e.get("contents") == Some(&json!("unrelated"))));
+}
+
+/// A page that never had content in the file (made live with a blob package) is blank until its
+/// package is here, and the rest saves.
+#[test]
+fn a_new_page_waiting_for_its_blob_is_saved_blank() {
+    let pkg = edited_package();
+    let blobs = Arc::new(FakeBlobs::default());
+    blobs.fail.store(usize::MAX / 2, Ordering::SeqCst);
+    let mut rig = Rig::new(base(1), blobs);
+    let state = rig.checkpoint();
+    let mut d = PdfDoc::from_state(&state).expect("state");
+    d.set_client(77).expect("space");
+    let mut entry = rig.shared().pages.values().next().expect("a page").clone();
+    entry.insert("pos".into(), Value::from("~"));
+    entry.insert("content".into(), content_of(&pkg, false));
+    let id = pdfcraft_live::schema::live_id(77, 1);
+    d.write(&[Write::Put { root: RootName::Pages, id: id.clone(), entry }]).expect("write");
+    let bytes = rig.save(&d.state());
+    let file = reopened(&bytes);
+    assert_eq!(file.page_order().last(), Some(&id), "the new page is made");
+    assert!(!page_text(&bytes, &id).contains("Edited"), "blank until its package is here");
 }
 
 // ---- refusals ------------------------------------------------------------------------------------
@@ -750,6 +805,59 @@ async fn the_worker_loop_saves_incrementally_and_keeps_an_outside_change_as_a_co
     let s = nc.lock().unwrap();
     assert_eq!(s.copies, vec!["Live (conflict 2026-11-21 1403).pdf".to_owned()]);
     assert!(s.puts[1].starts_with(&first), "the room goes on appending to its own file");
+}
+
+/// FX2 (PX F4b) through the shared worker loop: the worker's blob fetch is blocked; an unrelated
+/// comment is still written on time, the page keeps its saved content, and the editors get a
+/// notice naming the page; unblocked, the page lands at the next save.
+#[tokio::test]
+async fn the_worker_loop_writes_other_changes_while_a_page_waits_for_its_blob() {
+    let bytes = base(2);
+    let pkg = edited_package();
+    let (addr, nc) = fake_nextcloud(&bytes).await;
+    let secret = Secret::new("CRAFT_WORKER_SECRET", Some(&"w".repeat(64))).expect("secret");
+    let client = Nextcloud::new(&format!("http://{addr}"), Arc::new(secret)).expect("client");
+    let (_tx, rx) = tokio::sync::watch::channel(TOKEN.to_owned());
+    let files = RoomFiles::new(Arc::new(client), NC_ROOM.to_owned(), rx);
+    let relay = MemRelay::new();
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let blobs = Arc::new(FakeBlobs::default());
+    blobs.put(&pkg);
+    blobs.fail.store(usize::MAX / 2, Ordering::SeqCst);
+    let svc = Arc::new(service_with(blobs.clone()));
+    let doc_room = format!("doc:{NC_ROOM}");
+    let mut room = Room::open_with(svc, relay.connect(SERVICE_UID, "Document service", true), files, clock.clone()).await.expect("room opens");
+    let mut alice = Editor::join(&relay, &doc_room, &bytes);
+    for _ in 0..8 {
+        step(&mut room, &mut alice, &clock).await;
+    }
+    let page = alice.live.shared().page_order()[0].clone();
+    let mut bob = raw_peer(&relay, &doc_room, &bytes, || alice.pump());
+    publish_blob(&mut bob, &page, &pkg);
+    for _ in 0..3 {
+        bob.pump();
+        step(&mut room, &mut alice, &clock).await;
+    }
+    alice.apply(note(1, 40.0, "unrelated"));
+    run(&mut room, &mut alice, &clock, &nc, |s| !s.puts.is_empty()).await;
+    let first = nc.lock().unwrap().puts.last().cloned().expect("a write");
+    assert!(first.starts_with(&bytes), "an update of the base");
+    assert!(reopened(&first).annots.values().any(|e| e.get("contents") == Some(&json!("unrelated"))), "the unrelated comment is in the file");
+    assert!(page_text(&first, &page).contains("Page 1"), "the waiting page keeps its saved content");
+    let told = texts(&alice.live.take_notices());
+    assert!(told.contains(&service::waiting_text(&[1])), "the editors are told page 1 waits: {told:?}");
+
+    blobs.fail.store(0, Ordering::SeqCst);
+    run(&mut room, &mut alice, &clock, &nc, |s| s.puts.last().is_some_and(|b| page_text(b, &first_page_id(b)).contains("Edited 1"))).await;
+    let last = nc.lock().unwrap().puts.last().cloned().expect("a write");
+    assert!(last.starts_with(&first), "still incremental");
+    assert!(page_text(&last, &page).contains("Edited 1"), "the page lands at the next save");
+    assert!(texts(&alice.live.take_notices()).contains(&service::arrived_text(&[1])));
+}
+
+/// The id of the first page of `bytes`.
+fn first_page_id(bytes: &[u8]) -> String {
+    reopened(bytes).page_order().remove(0)
 }
 
 async fn step(room: &mut Room<MemHub, PdfService>, alice: &mut Editor, clock: &TestClock) {
