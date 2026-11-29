@@ -234,6 +234,15 @@ fn contains_ref(o: &Object, map: &HashMap<ObjRef, ObjRef>) -> bool {
 /// Repeated candidates are processed once, by complete object reference.
 /// Returns how many objects were removed.
 pub fn dedupe_resources(doc: &mut Document, candidates: &[ObjRef], index_existing: bool) -> usize {
+    let existing: Vec<ObjRef> =
+        if index_existing { doc.object_numbers().into_iter().map(|num| ObjRef::new(num, doc.generation(num))).collect() } else { Vec::new() };
+    dedupe_among(doc, candidates, &existing)
+}
+
+/// [`dedupe_resources`] with only `existing` (objects already in `doc`) as merge targets besides
+/// the candidates themselves, for an operation that knows where equal resources would be (the
+/// page's previous resources) and must not read the whole document to find them.
+pub(crate) fn dedupe_among(doc: &mut Document, candidates: &[ObjRef], existing: &[ObjRef]) -> usize {
     let cand: HashSet<ObjRef> = candidates.iter().copied().collect();
     let mut sorted: Vec<ObjRef> = candidates.to_vec();
     sorted.sort_unstable_by_key(|r| (r.num, r.generation));
@@ -242,12 +251,9 @@ pub fn dedupe_resources(doc: &mut Document, candidates: &[ObjRef], index_existin
     sorted.dedup();
     // Existing objects first, so candidates merge into them rather than the reverse.
     let mut all: Vec<(ObjRef, std::sync::Arc<Object>)> = Vec::new();
-    if index_existing {
-        for num in doc.object_numbers() {
-            let r = ObjRef::new(num, doc.generation(num));
-            if !cand.contains(&r) {
-                all.push((r, doc.get(r)));
-            }
+    for r in existing {
+        if !cand.contains(r) {
+            all.push((*r, doc.get(*r)));
         }
     }
     all.extend(sorted.iter().map(|r| (*r, doc.get(*r))));
