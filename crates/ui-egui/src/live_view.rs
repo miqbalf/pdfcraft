@@ -1,7 +1,8 @@
-//! The live session as the window shows it (lane PE, PL1 §3 "Web").
+//! The live session as the window shows it (lane PE, PL1 §3 "Web"; the desktop's
+//! `--live-session`, lane PF, through the same hook since lane PI).
 //!
-//! The UI knows nothing of the live crate: the host (the web app, over `pdfcraft-live`)
-//! implements [`LiveLink`] and sets [`PdfCraftApp::live_link`]. The UI then
+//! The UI knows nothing of the live crate: the host (the web app or the desktop app, over
+//! `pdfcraft-live`) implements [`LiveLink`] and sets [`PdfCraftApp::live_link`]. The UI then
 //! - drives it once per `logic` pass ([`LiveLink::frame`]); when the link changed the document
 //!   (another editor's change landed) every view of it is refreshed and the window repaints,
 //!   with no input;
@@ -16,7 +17,13 @@
 //! - draws the other editors: a pointer with their name, an outline round the comment they have
 //!   selected, "editing" badges on page thumbnails, and the presence bar with the status line
 //!   ("Live · saved 10:42", "Reconnecting…", "Read-only"). They are painted, never fed to the
-//!   pages as input (the page-pointer rule in canvas/page_pointer).
+//!   pages as input (the page-pointer rule in canvas/page_pointer);
+//! - turns Save of the live document into the host's line when it has one
+//!   ([`LiveLink::save_line`], the desktop's "saved live"), never a file write; Save As and Export
+//!   stay local;
+//! - has the control channel refuse edits out loud while the host holds them
+//!   ([`LiveLink::edits_held`], the desktop while it connects), and report [`LiveLink::state`]
+//!   under `live` in `ui.inspect` and `ui.state`.
 
 use egui::{Color32, CornerRadius, Stroke};
 use pdfcraft_engine::commands::CommandSpec;
@@ -127,6 +134,9 @@ pub enum LiveLine {
     },
     Reconnecting,
     ReadOnly,
+    /// Joined, with a line of the host's own in place of the save time (the desktop's "Changes
+    /// are not being saved right now").
+    Note(String),
     /// The session ended or was refused, with why.
     Ended(String),
 }
@@ -141,7 +151,20 @@ impl LiveLine {
             LiveLine::Live { saved: None } => tl!(LIVE_TEXT).to_owned(),
             LiveLine::Reconnecting => tl!(RECONNECTING_TEXT).to_owned(),
             LiveLine::ReadOnly => tl!(READ_ONLY_TEXT).to_owned(),
-            LiveLine::Ended(why) => tl!(why).to_owned(),
+            LiveLine::Note(text) | LiveLine::Ended(text) => tl!(text).to_owned(),
+        }
+    }
+
+    /// A short name for the control channel.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            LiveLine::Connecting => "connecting",
+            LiveLine::Live { .. } => "live",
+            LiveLine::Reconnecting => "reconnecting",
+            LiveLine::ReadOnly => "read-only",
+            LiveLine::Note(_) => "note",
+            LiveLine::Ended(_) => "ended",
         }
     }
 }
@@ -224,6 +247,21 @@ pub trait LiveLink {
     fn can_redo(&self) -> bool;
     /// Tell the others where this editor is.
     fn here(&mut self, here: &LiveHere);
+    /// What Save of the live document says instead of writing a file (the desktop: the room's
+    /// saver stores it). `None`: Save goes on as usual (the web page refuses it itself).
+    fn save_line(&self) -> Option<String> {
+        None
+    }
+    /// Why edits are held now (the desktop while it connects: edits made before the join would
+    /// be lost), for the control channel to refuse them out loud. The edit gate refuses them too.
+    fn edits_held(&self) -> Option<String> {
+        None
+    }
+    /// The live state for the control channel (`ui.inspect`, `ui.state`). Never the ticket.
+    fn state(&self) -> serde_json::Value {
+        let line = self.line();
+        serde_json::json!({"status": line.name(), "line": line.text()})
+    }
 }
 
 /// What the views draw of the other editors this frame.
@@ -411,6 +449,14 @@ impl PdfCraftApp {
         link.command_refusal(class, &pages).map(|why| tl!(&why).to_owned())
     }
 
+    /// Save of document `id` when it is live and the host saves it: says so and returns true;
+    /// false otherwise.
+    pub(crate) fn live_save(&mut self, id: DocId) -> bool {
+        let Some(line) = self.live_link.as_ref().filter(|l| l.doc() == Some(id)).and_then(|l| l.save_line()) else { return false };
+        self.notify(tl!(&line).to_owned());
+        true
+    }
+
     /// Restore what live notice `i` is about, and take the notice away.
     pub fn live_restore(&mut self, i: usize) {
         if i >= self.live_notices.len() {
@@ -484,7 +530,8 @@ impl PdfCraftApp {
     }
 }
 
-/// Whether a command with `needs` changes the document.
+/// Whether a command with `needs` changes the document (Undo and Redo included: the control
+/// channel holds them while a live session connects; the greying handles them first).
 pub(crate) fn changes_document(needs: pdfcraft_engine::commands::Needs) -> bool {
     use pdfcraft_engine::commands::Needs as N;
     matches!(
@@ -499,7 +546,15 @@ pub(crate) fn changes_document(needs: pdfcraft_engine::commands::Needs) -> bool 
             | N::Marks(_)
             | N::Security
             | N::ProtectedSecurity
+            | N::Undo
+            | N::Redo
     )
+}
+
+/// Keys that only move around, taken while a live session holds edits.
+pub(crate) fn moves_only(key: egui::Key) -> bool {
+    use egui::Key as K;
+    matches!(key, K::ArrowUp | K::ArrowDown | K::ArrowLeft | K::ArrowRight | K::Home | K::End | K::PageUp | K::PageDown | K::Tab | K::Escape)
 }
 
 /// Paint the other editors on the pages drawn this frame: a pointer with their name, and an
@@ -564,6 +619,10 @@ pub(crate) mod fake {
         pub remote: Rc<RefCell<Vec<Remote>>>,
         pub peers: Vec<LivePeer>,
         pub loading: Vec<usize>,
+        /// Edits held (connecting), with why.
+        pub held: Option<String>,
+        /// What Save says, when the host saves the document.
+        pub save_line: Option<String>,
     }
 
     impl FakeLink {
@@ -578,6 +637,8 @@ pub(crate) mod fake {
                 remote: Rc::default(),
                 peers: Vec::new(),
                 loading: Vec::new(),
+                held: None,
+                save_line: None,
             }
         }
     }
@@ -594,7 +655,7 @@ pub(crate) mod fake {
             LiveTick { keep: true, changed: false }
         }
         fn gate(&self, edit: &Edit) -> LiveGate {
-            if let Some(why) = &self.refuse {
+            if let Some(why) = self.held.as_ref().or(self.refuse.as_ref()) {
                 return LiveGate::Refused(why.clone());
             }
             match pdfcraft_engine::live_scope(edit) {
@@ -628,7 +689,7 @@ pub(crate) mod fake {
             std::mem::take(&mut self.notices)
         }
         fn line(&self) -> LiveLine {
-            LiveLine::Live { saved: Some("10:42".into()) }
+            if self.held.is_some() { LiveLine::Connecting } else { LiveLine::Live { saved: Some("10:42".into()) } }
         }
         fn peers(&self) -> Vec<LivePeer> {
             self.peers.clone()
@@ -647,6 +708,12 @@ pub(crate) mod fake {
         }
         fn here(&mut self, here: &LiveHere) {
             self.seen.borrow_mut().here.push(here.clone());
+        }
+        fn save_line(&self) -> Option<String> {
+            self.save_line.clone()
+        }
+        fn edits_held(&self) -> Option<String> {
+            self.held.clone()
         }
     }
 }
@@ -791,6 +858,43 @@ mod tests {
         link.can_undo = true;
         app.live_link = Some(Box::new(link));
         assert!(app.command_enabled(undo));
+    }
+
+    /// Save of a live document the host saves writes nothing and says the host's line (lane PF's
+    /// desktop: the room's saver stores it); an edit the link refuses is not applied and says why.
+    #[test]
+    fn save_of_a_live_document_the_host_saves_writes_nothing_and_says_so() {
+        let (mut app, doc, _) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.save_line = Some("Live: the server saves this document as you edit".into());
+            link
+        });
+        assert!(app.save_active(crate::SaveTarget::InPlace), "Save of a live document is done at once");
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.contains("server saves")));
+        assert!(app.session.get(doc).unwrap().path.is_none(), "no file was written or chosen");
+
+        let (mut app, doc, _) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.refuse = Some("Read-only".into());
+            link
+        });
+        let before = app.session.get(doc).unwrap().edit_generation();
+        assert!(!app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        assert_eq!(app.session.get(doc).unwrap().edit_generation(), before);
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t == "Read-only"));
+    }
+
+    /// Another document in the same window edits as usual.
+    #[test]
+    fn other_documents_are_not_routed() {
+        let (mut app, _, (seen, _)) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.refuse = Some("Read-only".into());
+            link
+        });
+        app.open_bytes("other.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
+        assert!(app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        assert!(seen.borrow().deleted.is_empty() && seen.borrow().content.is_empty());
     }
 
     /// Other editors are drawn from the link each frame: pointers on the views of the live

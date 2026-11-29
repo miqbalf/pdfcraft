@@ -6,8 +6,8 @@ impl Control {
     /// actionable errors.
     pub(super) fn handle(&mut self, ctx: &egui::Context, host: &mut impl Host, method: &str, p: &Value, since: web_time::Instant) -> Handled {
         let str_param = |k: &str| p.get(k).and_then(Value::as_str).ok_or_else(|| format!("{method}: missing string parameter {k}"));
-        // While a desktop live session connects, edits would be dropped at the join: refuse them
-        // out loud (the DJ-G lesson). Moving around and reading still work.
+        // While a live session holds edits (the desktop's, connecting), they would be dropped at
+        // the join: refuse them out loud (the DJ-G lesson). Moving around and reading still work.
         if let Some(why) = host.live_held()
             && edits(method, p)
         {
@@ -389,12 +389,12 @@ fn rect_param(v: &Value) -> Result<egui::Rect, String> {
 fn edits(method: &str, p: &Value) -> bool {
     match method {
         "ui.type" | "ui.drag" => true,
-        "ui.key" => p.get("key").and_then(Value::as_str).and_then(egui::Key::from_name).is_none_or(|k| !crate::live_desk::moves_only(k)),
+        "ui.key" => p.get("key").and_then(Value::as_str).and_then(egui::Key::from_name).is_none_or(|k| !crate::live_view::moves_only(k)),
         "ui.command" => p
             .get("id")
             .and_then(Value::as_str)
             .and_then(pdfcraft_engine::commands::command)
-            .is_some_and(|spec| crate::live_desk::changes_document(spec.needs)),
+            .is_some_and(|spec| crate::live_view::changes_document(spec.needs)),
         _ => false,
     }
 }
@@ -418,7 +418,9 @@ mod live_tests {
         app.open_bytes("live.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
         let doc = app.views[0].id;
         let held = "live session connecting; edits not accepted yet";
-        app.live_desk = Some(Box::new(crate::live_desk::FakeDesk { doc, held: Some(held.into()), refuse: None, deleted: std::rc::Rc::default() }));
+        let mut link = crate::live_view::fake::FakeLink::new(doc);
+        link.held = Some(held.into());
+        app.live_link = Some(Box::new(link));
         let now = web_time::Instant::now();
         for (method, p) in [
             ("ui.type", json!({"text": "x"})),
@@ -435,7 +437,7 @@ mod live_tests {
         assert_eq!(found["live"]["status"], "connecting");
         let Handled::Now(Ok(state)) = control.handle(&ctx, &mut app, "ui.state", &json!({}), now) else { panic!("ui.state failed") };
         assert_eq!(state["live"]["status"], "connecting");
-        app.live_desk = Some(Box::new(crate::live_desk::FakeDesk { doc, held: None, refuse: None, deleted: std::rc::Rc::default() }));
+        app.live_link = Some(Box::new(crate::live_view::fake::FakeLink::new(doc)));
         assert!(!refused(&control.handle(&ctx, &mut app, "ui.type", &json!({"text": "x"}), now), held));
     }
 }

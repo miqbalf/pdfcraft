@@ -246,12 +246,12 @@ pub(crate) trait Host {
     /// Request application exit; returns whether it closed without asking for confirmation.
     fn quit(&mut self, ctx: &egui::Context) -> bool;
 
-    /// Why edits are refused now: a desktop live session still connecting (lane PF).
+    /// Why edits are refused now: a live session holding them (the desktop's while it connects).
     fn live_held(&self) -> Option<String> {
         None
     }
 
-    /// The desktop live session's state, for `ui.inspect` and `ui.state`.
+    /// The live session's state, for `ui.inspect` and `ui.state`.
     fn live_state(&self) -> Option<Value> {
         None
     }

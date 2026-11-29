@@ -56,11 +56,11 @@ impl Host for crate::PdfCraftApp {
     }
 
     fn live_held(&self) -> Option<String> {
-        self.live_desk.as_ref().and_then(|d| d.edits_held())
+        self.live_link.as_ref().and_then(|l| l.edits_held())
     }
 
     fn live_state(&self) -> Option<Value> {
-        self.live_desk.as_ref().map(|d| d.state())
+        self.live_link.as_ref().map(|l| l.state())
     }
 
     fn state(&self) -> Value {

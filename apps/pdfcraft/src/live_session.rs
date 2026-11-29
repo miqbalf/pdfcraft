@@ -8,16 +8,23 @@
 //! says so. Later, a relay that refuses the first link or has not joined it within
 //! `JOIN_WITHIN` has the same effect: edits wait for the join, so nothing made meanwhile is
 //! lost. The ticket is never logged.
+//!
+//! The window sees the session through the shared [`LiveLink`] hook (lane PI): the same gate,
+//! peers, busy pages, "loading page N" placeholders, presence and notices with Restore as the
+//! web page, plus the desktop's own Save line ("saved live") and its held edits while it
+//! connects. The presence and notice mapping follows the web app's `Linked`
+//! (`apps/pdfcraft-web/src/live_link.rs`); an app does not depend on another app's crate.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::SystemTime;
 
 use craft_collab::Hub;
-use pdfcraft_engine::{DocId, Edit, Session};
-use pdfcraft_live::desktop::{self, Desk, DeskEvent, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
-use pdfcraft_live::{Gate, PdfLive};
+use pdfcraft_engine::{DocId, Edit};
+use pdfcraft_live::desktop::{self, Desk, DeskEvent, DeskStatus, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
+use pdfcraft_live::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, PdfLive, PdfPos, Peer, Presence, Tomb};
 use pdfcraft_ui_egui::PdfCraftApp;
-use pdfcraft_ui_egui::live_desk::{LiveDesk, LiveRoute};
+use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveTick};
 use serde_json::{Value, json};
 
 /// The window's live session. Fields drop in order: the session, then the runtime its links
@@ -26,8 +33,44 @@ pub struct DesktopLive<H: Hub = DesktopHub> {
     live: PdfLive<H>,
     desk: Desk,
     file: SessionFile,
+    /// Restore tokens handed to the window, and what they bring back.
+    tombs: BTreeMap<u64, Tomb>,
+    next_token: u64,
+    notices: Vec<LiveNotice>,
+    peers: Vec<Peer<PdfPos>>,
+    /// Page ids in this window's page order, as of the last frame.
+    ids: Vec<String>,
+    /// The last place sent, so an unchanged one is not sent again.
+    sent: Option<LiveHere>,
+    /// The page whose edit mode this window holds (PO's `begin_editing`).
+    editing: Option<String>,
     /// The links' runtime (none for a test hub).
     _runtime: Option<Runtime>,
+}
+
+/// The `/NM` prefix of a comment made live (`craft-live:<hex>`).
+const NM_PREFIX: &str = "craft-live:";
+
+impl<H: Hub> DesktopLive<H> {
+    fn new(live: PdfLive<H>, desk: Desk, file: SessionFile, runtime: Option<Runtime>) -> DesktopLive<H> {
+        DesktopLive {
+            live,
+            desk,
+            file,
+            tombs: BTreeMap::new(),
+            next_token: 1,
+            notices: Vec::new(),
+            peers: Vec::new(),
+            ids: Vec::new(),
+            sent: None,
+            editing: None,
+            _runtime: runtime,
+        }
+    }
+
+    fn page_ids(&self, pages: &[usize]) -> Vec<String> {
+        pages.iter().filter_map(|&p| self.ids.get(p).cloned()).collect()
+    }
 }
 
 /// Opens the launcher's working copy (the first of `files`, removed from it) in `app`: live when
@@ -66,7 +109,7 @@ pub fn open(app: &mut PdfCraftApp, session: &str, files: &mut Vec<String>) {
     }
     let Some(doc) = app.active.and_then(|i| app.views.get(i)).map(|v| v.id) else { return };
     match start(app, session, &file, &relay, doc) {
-        Ok(live) => app.live_desk = Some(Box::new(live)),
+        Ok(live) => app.live_link = Some(Box::new(live)),
         Err(why) => {
             desktop::signal_fallback(session, &why);
             app.notify(not_shared_line(&why));
@@ -103,7 +146,7 @@ fn start(app: &mut PdfCraftApp, session: &Path, file: &SessionFile, relay: &str,
     if !file.saver {
         app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned());
     }
-    Ok(DesktopLive { live, desk: Desk::new(session, file, Box::new(Monotonic::default())), file: file.clone(), _runtime: Some(runtime) })
+    Ok(DesktopLive::new(live, Desk::new(session, file, Box::new(Monotonic::default())), file.clone(), Some(runtime)))
 }
 
 /// `HH:MM` in local time.
@@ -111,75 +154,192 @@ fn hhmm(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t).format("%H:%M").to_string()
 }
 
-impl<H: Hub + 'static> LiveDesk for DesktopLive<H> {
-    fn doc(&self) -> DocId {
-        self.live.doc()
+impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
+    fn doc(&self) -> Option<DocId> {
+        Some(self.live.doc())
     }
 
-    fn frame(&mut self, app: &mut PdfCraftApp) -> bool {
-        if app.session.get(self.live.doc()).is_none() {
+    fn frame(&mut self, app: &mut PdfCraftApp) -> LiveTick {
+        let doc = self.live.doc();
+        if app.session.get(doc).is_none() {
             // The tab was closed: leave the room.
             self.live.end(&mut app.session, "closed");
-            return false;
+            return LiveTick { keep: false, changed: true };
         }
-        self.live.pump(&mut app.session);
-        for notice in self.live.take_notices() {
-            app.notify(pdfcraft_ui_egui::i18n::t(&notice.text).to_owned());
+        let status_before = self.desk.status(&self.live);
+        let peers = self.live.pump(&mut app.session);
+        let mut changed = peers.len() != self.peers.len() || peers.iter().zip(&self.peers).any(|(a, b)| a.id != b.id || a.caret != b.caret);
+        self.peers = peers;
+        self.ids = self.live.shared().page_order();
+        for n in self.live.take_notices() {
+            let restore = n.restore.map(|t| {
+                let token = self.next_token;
+                self.next_token += 1;
+                self.tombs.insert(token, t);
+                token
+            });
+            self.notices.push(LiveNotice { text: n.text, restore });
         }
-        let event = self.desk.tick(&mut self.live, &mut app.session);
-        match event {
+        match self.desk.tick(&mut self.live, &mut app.session) {
             Some(DeskEvent::FellBack(why)) => {
                 // Nothing was edited (edits wait for the join): the document is the working
                 // copy's, and Save now writes it.
                 app.notify(not_shared_line(pdfcraft_ui_egui::i18n::t(&why)));
-                return false;
+                return LiveTick { keep: false, changed: true };
             }
             Some(DeskEvent::Restarted) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::RESTARTED_TEXT).to_owned()),
             Some(DeskEvent::NotSaving) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned()),
             Some(DeskEvent::Renewed) | None => {}
         }
         // The room's saver has stored every edit this window made: closing need not ask to save.
-        let doc = self.live.doc();
         if self.live.core().saved().is_some() && self.live.core().edits_saved() && app.session.get(doc).is_some_and(|d| d.dirty) {
             app.session.mark_saved_live(doc);
         }
-        true
+        changed |= self.desk.status(&self.live) != status_before;
+        LiveTick { keep: true, changed }
     }
 
-    fn route(&mut self, session: &Session, edit: &Edit) -> LiveRoute {
+    fn gate(&self, edit: &Edit) -> LiveGate {
         if let Some(why) = self.desk.edits_held() {
-            return LiveRoute::Refused(why.to_owned());
+            return LiveGate::Refused(why.to_owned());
         }
         if !self.live.editable() {
-            return LiveRoute::Refused(self.live.not_editable());
+            return LiveGate::Refused(self.live.not_editable());
         }
         match self.live.gate(edit) {
-            Gate::Refused(why) => return LiveRoute::Refused(why),
+            Gate::Free => LiveGate::Free,
             // A page content edit runs in lane PO's queue under its pages' locks, at a later pump.
-            Gate::Ordered => {
-                return match self.live.run_content(edit.clone()) {
-                    Ok(()) => LiveRoute::Taken,
-                    Err(why) => LiveRoute::Refused(why),
-                };
-            }
-            _ => {}
-        }
-        match edit {
-            // Through the live tombstones, never the engine's own delete (PC).
-            Edit::DeletePages { pages } => {
-                self.live.delete_page_numbers(session, pages);
-                LiveRoute::Taken
-            }
-            _ => LiveRoute::Run,
+            Gate::Ordered => LiveGate::Ordered,
+            Gate::Refused(why) => LiveGate::Refused(why),
+            _ => LiveGate::Refused(NOT_SHARED_TEXT.to_owned()),
         }
     }
 
-    fn status(&self) -> String {
-        self.desk.status(&self.live).line(hhmm)
+    fn command_refusal(&self, class: CommandClass, pages: &[usize]) -> Option<String> {
+        match class {
+            CommandClass::Never(r) => Some(r.text().to_owned()),
+            CommandClass::NotShared => Some(NOT_SHARED_TEXT.to_owned()),
+            CommandClass::NewPages => Some(CONTENT_IN_PO_TEXT.to_owned()),
+            CommandClass::Content | CommandClass::ContentAll => {
+                if self.live.content_pending() {
+                    return Some(pdfcraft_live::content::BUSY_TEXT.to_owned());
+                }
+                self.page_ids(pages).iter().find_map(|id| self.live.page_busy(id))
+            }
+        }
     }
 
-    fn save_line(&self) -> String {
-        self.desk.save_line(&self.live, hhmm)
+    fn not_editable(&self) -> Option<String> {
+        if let Some(why) = self.desk.edits_held() {
+            return Some(why.to_owned());
+        }
+        (!self.live.editable()).then(|| self.live.not_editable())
+    }
+
+    fn run_content(&mut self, edit: Edit) -> Result<(), String> {
+        self.live.run_content(edit)
+    }
+
+    /// Through the live tombstones, never the engine's own delete (PC).
+    fn delete_pages(&mut self, pages: &[usize]) {
+        let ids = self.page_ids(pages);
+        if !ids.is_empty() {
+            self.live.delete_pages(ids);
+        }
+    }
+
+    fn restore(&mut self, token: u64) {
+        if let Some(t) = self.tombs.remove(&token) {
+            self.live.restore(t);
+        }
+    }
+
+    fn take_notices(&mut self) -> Vec<LiveNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn line(&self) -> LiveLine {
+        match self.desk.status(&self.live) {
+            DeskStatus::Connecting => LiveLine::Connecting,
+            DeskStatus::Live { saved_at } => LiveLine::Live { saved: saved_at.map(hhmm) },
+            DeskStatus::Reconnecting => LiveLine::Reconnecting,
+            DeskStatus::ReadOnly => LiveLine::ReadOnly,
+            DeskStatus::NotSaving => LiveLine::Note(desktop::NOT_SAVING_TEXT.to_owned()),
+            DeskStatus::Ended(why) => LiveLine::Ended(why),
+        }
+    }
+
+    fn peers(&self) -> Vec<LivePeer> {
+        let annots = self.peers.iter().any(|p| p.caret.as_ref().is_some_and(|c| c.annot.is_some())).then(|| self.live.shared().annots);
+        self.peers
+            .iter()
+            .map(|p| {
+                let caret = p.caret.as_ref();
+                let annot_rect = caret.and_then(|c| c.annot.as_ref()).and_then(|id| annots.as_ref()?.get(id)).and_then(|e| {
+                    let r = e.get("rect")?.as_array()?;
+                    let v: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
+                    <[f64; 4]>::try_from(v).ok()
+                });
+                LivePeer {
+                    name: p.display.clone(),
+                    color_seed: p.color_seed,
+                    page: caret.and_then(|c| c.page),
+                    at: caret.and_then(|c| c.at),
+                    annot_rect,
+                    editing: caret.is_some_and(|c| c.editing),
+                }
+            })
+            .collect()
+    }
+
+    fn busy_pages(&self) -> Vec<(usize, String)> {
+        self.ids.iter().enumerate().filter_map(|(i, id)| self.live.page_busy(id).map(|why| (i, why))).collect()
+    }
+
+    fn loading_pages(&self) -> Vec<usize> {
+        let loading = self.live.loading_pages();
+        self.ids.iter().enumerate().filter(|(_, id)| loading.contains(id)).map(|(i, _)| i).collect()
+    }
+
+    fn can_undo(&self) -> bool {
+        self.live.can_undo()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.live.can_redo()
+    }
+
+    fn here(&mut self, here: &LiveHere) {
+        let Some(id) = self.ids.get(here.page).cloned() else { return };
+        // The edit mode holds the page's lock while a box on it is open (PL1 §1), and lets it go
+        // when the box closes; PO's idle release covers a box left open.
+        match (&self.editing, here.editing) {
+            (Some(held), true) if *held == id => self.live.touch_editing(),
+            (_, true) => {
+                if self.editing.is_some() {
+                    self.live.end_editing();
+                }
+                if let Err(why) = self.live.begin_editing(&id) {
+                    log::info!("live: edit mode not held: {why}");
+                }
+                self.editing = Some(id.clone());
+            }
+            (Some(_), false) => {
+                self.live.end_editing();
+                self.editing = None;
+            }
+            (None, false) => {}
+        }
+        if self.sent.as_ref() == Some(here) {
+            return;
+        }
+        self.sent = Some(here.clone());
+        let annot = here.annot.as_deref().and_then(|nm| nm.strip_prefix(NM_PREFIX)).map(str::to_owned);
+        self.live.send_presence(&Presence { page: id, at: here.at, annot, editing: here.editing });
+    }
+
+    fn save_line(&self) -> Option<String> {
+        Some(self.desk.save_line(&self.live, hhmm))
     }
 
     fn edits_held(&self) -> Option<String> {
@@ -198,6 +358,8 @@ impl<H: Hub + 'static> LiveDesk for DesktopLive<H> {
             "saver": self.file.saver,
             "content_pending": self.live.content_pending(),
             "loading_pages": self.live.loading_pages().len(),
+            "busy_pages": self.busy_pages().len(),
+            "peers": self.peers.len(),
             "doc": self.live.doc().0,
         })
     }
@@ -206,6 +368,8 @@ impl<H: Hub + 'static> LiveDesk for DesktopLive<H> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use pdfcraft_engine::Session;
 
     use super::*;
 
@@ -235,7 +399,7 @@ mod tests {
 
     /// The working copy is open under its own path, so Save writes it for the launcher to upload.
     fn edits_the_working_copy(app: &PdfCraftApp, file: &str) -> bool {
-        app.live_desk.is_none() && app.views.len() == 1 && app.session.get(app.views[0].id).is_some_and(|d| d.path.as_deref() == Some(file))
+        app.live_link.is_none() && app.views.len() == 1 && app.session.get(app.views[0].id).is_some_and(|d| d.path.as_deref() == Some(file))
     }
 
     #[test]
@@ -268,7 +432,7 @@ mod tests {
         let mut app = PdfCraftApp::new();
         open(&mut app, &session, &mut vec![file.clone()]);
         assert_eq!(reason(&session), None);
-        let desk = app.live_desk.as_ref().expect("the session starts");
+        let desk = app.live_link.as_ref().expect("the session starts");
         assert_eq!(desk.edits_held().as_deref(), Some(desktop::CONTROL_CONNECTING_TEXT));
         assert_eq!(desk.state()["status"], "connecting");
         assert!(!app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
@@ -297,7 +461,7 @@ mod tests {
             let doc = app.views[0].id;
             let live = PdfLive::start(relay.connect("ann", "Ann", true), ROOM, &mut app.session, doc, "ann", pdfcraft_live::Access::Edit).unwrap();
             let desk = Desk::new(Path::new(&session), &sf, Box::new(Monotonic::default()));
-            app.live_desk = Some(Box::new(DesktopLive { live, desk, file: sf, _runtime: None }));
+            app.live_link = Some(Box::new(DesktopLive::new(live, desk, sf, None)));
             let mut s = Session::new();
             let sdoc = s.open("Doc.pdf", None, std::sync::Arc::new(FORM.to_vec()), None).unwrap();
             let uid = craft_live::SERVICE_UID;
@@ -308,16 +472,15 @@ mod tests {
             room
         }
 
-        fn desk(&self) -> &dyn LiveDesk {
-            self.app.live_desk.as_deref().unwrap()
+        fn desk(&self) -> &dyn LiveLink {
+            self.app.live_link.as_deref().unwrap()
         }
 
         /// The window's frames and the saver's pumps until the relay is quiet.
         fn pump(&mut self) {
             for _ in 0..40 {
-                let mut d = self.app.live_desk.take().unwrap();
-                assert!(d.frame(&mut self.app), "the session ended");
-                self.app.live_desk = Some(d);
+                self.app.live_link_frame();
+                assert!(self.app.live_link.is_some(), "the session ended");
                 let (s, _, live) = &mut self.saver;
                 live.pump(s);
             }
@@ -341,11 +504,35 @@ mod tests {
         let mut room = Room::new("ordered");
         let edit = Edit::EditTextLine { page: 0, line: 0, text: "x".into() };
         assert_eq!(pdfcraft_live::gate(&edit), Gate::Ordered);
-        let mut d = room.app.live_desk.take().unwrap();
-        let route = d.route(&room.app.session, &edit);
-        assert!(matches!(route, LiveRoute::Taken), "{route:?}");
-        assert_eq!(d.state()["content_pending"], true, "queued for its page lock");
-        room.app.live_desk = Some(d);
+        let generation = room.app.session.get(room.app.views[0].id).unwrap().edit_generation();
+        assert!(room.app.apply_edit(edit), "taken by the live session");
+        assert_eq!(room.desk().state()["content_pending"], true, "queued for its page lock");
+        assert_eq!(room.app.session.get(room.app.views[0].id).unwrap().edit_generation(), generation, "the engine did not run it unlocked");
+    }
+
+    /// Another editor holds page 1 (a text box open there): the desktop window greys that page's
+    /// content commands, as the web window does (one shared `LiveLink`); comments stay on.
+    #[test]
+    fn a_peers_page_lock_greys_the_page_on_the_desktop() {
+        use craft_live::testing::ROOM;
+        let mut room = Room::new("busy");
+        let mut s = Session::new();
+        let bdoc = s.open("Doc.pdf", None, std::sync::Arc::new(FORM.to_vec()), None).unwrap();
+        let mut bob = PdfLive::start(room.relay.connect("bob", "Bob", true), ROOM, &mut s, bdoc, "bob", pdfcraft_live::Access::Edit).unwrap();
+        for _ in 0..10 {
+            bob.pump(&mut s);
+            room.pump();
+        }
+        assert!(room.app.command_ready("edit.edit_text"), "page 1 is free");
+        let first = bob.shared().page_order()[0].clone();
+        bob.begin_editing(&first).expect("Bob asks for page 1");
+        for _ in 0..10 {
+            bob.pump(&mut s);
+            room.pump();
+        }
+        assert!(bob.editing().is_some_and(|e| e.held), "Bob holds page 1");
+        assert!(!room.app.command_ready("edit.edit_text"), "page 1 is Bob's: its content commands are greyed");
+        assert!(room.app.command_ready("comment.note"), "comments stay on");
     }
 
     /// Once the room's saver has stored this window's edit, the document is not dirty: closing
