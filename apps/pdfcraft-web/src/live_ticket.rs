@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(j.message("oc:1:a", Access::Edit, false), Next::Refresh);
         assert_eq!(j.message("oc:1:a", Access::Read, false), Next::AccessDropped);
         assert_eq!(j.message("oc:1:b", Access::Edit, false), Next::Restarted);
-        assert!(RENEW_EVERY_MS < TICKET_LIFE_MS, "renewed before it runs out");
+        const { assert!(RENEW_EVERY_MS < TICKET_LIFE_MS, "renewed before it runs out") };
         assert!(!ticket_expired(0.0, RENEW_EVERY_MS), "renewed in time");
         assert!(ticket_expired(0.0, TICKET_LIFE_MS), "no renewal came");
         j.failed();

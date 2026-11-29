@@ -16,7 +16,7 @@
 //! - draws the other editors: a pointer with their name, an outline round the comment they have
 //!   selected, "editing" badges on page thumbnails, and the presence bar with the status line
 //!   ("Live · saved 10:42", "Reconnecting…", "Read-only"). They are painted, never fed to the
-//!   pages as input (the `PagePointer` rule).
+//!   pages as input (the page-pointer rule in canvas/page_pointer).
 
 use egui::{Color32, CornerRadius, Stroke};
 use pdfcraft_engine::commands::CommandSpec;
