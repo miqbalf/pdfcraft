@@ -5519,7 +5519,9 @@ dependencies = [
  "pdfcraft-content",
  "pdfcraft-cos",
  "pdfcraft-oracle",
+ "pdfcraft-render",
  "proptest",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
 ]
 
