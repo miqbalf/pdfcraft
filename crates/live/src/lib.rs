@@ -38,6 +38,6 @@ pub use land::{Landing, Refs, land, land_all};
 pub use presence::Presence;
 pub use read::{read_roots, snapshot};
 pub use schema::{Entry, MAX_SEED_BYTES, Root, RootName, Snapshot, UPDATE_BUDGET, WIRE_LIMIT, schema};
-pub use session::{Access, EDIT_TOO_LARGE_TEXT, LiveFail, LiveStatus, Peer, PdfLive};
+pub use session::{Access, EDIT_TOO_LARGE_TEXT, LiveFail, LiveStatus, PdfLive, Peer};
 pub use tomb::{Notice, RESTORE_LABEL, Tomb};
 pub use undo::UNDO_SKIPPED_TEXT;

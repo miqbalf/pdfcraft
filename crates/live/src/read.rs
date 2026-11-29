@@ -285,7 +285,8 @@ pub(crate) const FORM_EXTRA: [&str; 4] = [DEL, DEL_BY, TAB, CALC];
 
 /// The props an annotation entry holds; `None` when they do not read or break a bound.
 pub(crate) fn annot_props(e: &Entry) -> Option<annot::AnnotProps> {
-    let m: Map<String, Value> = e.iter().filter(|(k, v)| !ANNOT_EXTRA.contains(&k.as_str()) && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let m: Map<String, Value> =
+        e.iter().filter(|(k, v)| !ANNOT_EXTRA.contains(&k.as_str()) && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
     let props: annot::AnnotProps = serde_json::from_value(Value::Object(m)).ok()?;
     props.check().ok()?;
     Some(props)
@@ -293,7 +294,8 @@ pub(crate) fn annot_props(e: &Entry) -> Option<annot::AnnotProps> {
 
 /// The props a form entry holds; `None` when they do not read or break a bound.
 pub(crate) fn field_props(e: &Entry) -> Option<forms::FieldProps> {
-    let m: Map<String, Value> = e.iter().filter(|(k, v)| !FORM_EXTRA.contains(&k.as_str()) && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let m: Map<String, Value> =
+        e.iter().filter(|(k, v)| !FORM_EXTRA.contains(&k.as_str()) && !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
     let props: forms::FieldProps = serde_json::from_value(Value::Object(m)).ok()?;
     props.check().ok()?;
     Some(props)

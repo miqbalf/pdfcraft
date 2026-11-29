@@ -96,7 +96,10 @@ impl Peer {
     fn annots_on(&self, page: usize) -> usize {
         let snap = self.engine();
         let Some(id) = snap.page_order().get(page).cloned() else { return 0 };
-        snap.annots.values().filter(|e| e.get("page").and_then(|p| p.as_str()) == Some(id.as_str()) && e.get("sub").and_then(|s| s.as_str()) != Some("Widget")).count()
+        snap.annots
+            .values()
+            .filter(|e| e.get("page").and_then(|p| p.as_str()) == Some(id.as_str()) && e.get("sub").and_then(|s| s.as_str()) != Some("Widget"))
+            .count()
     }
 }
 
@@ -245,7 +248,11 @@ fn assert_converged(peers: &[Peer], what: &str) {
             let mut cos = p.session.live_cos(p.doc).expect("open").clone();
             let landed = pdfcraft_live::land_all(&mut cos, &first, &mut pdfcraft_live::Refs::default());
             let after = snapshot(&cos).page_order();
-            panic!("{what}: engine {i} page order {engine:?} is not the replica's {:?}; a fresh land gives {landed:?} and {after:?}; notices {:?}", first.page_order(), p.notices);
+            panic!(
+                "{what}: engine {i} page order {engine:?} is not the replica's {:?}; a fresh land gives {landed:?} and {after:?}; notices {:?}",
+                first.page_order(),
+                p.notices
+            );
         }
     }
 }
@@ -394,7 +401,14 @@ fn an_update_over_the_budget_is_refused_and_put_back() {
     assert!(peers[0].apply(Edit::Batch { label: "Notes".into(), edits: notes }));
     settle(&mut peers, &relay);
     let eng = peers[0].engine();
-    assert!(peers[0].told(EDIT_TOO_LARGE_TEXT), "engine annots {:?} unread {:?}, shared {:?}, notices {:?}", eng.annots.len(), eng.unread, peers[0].live.shared().annots.keys().collect::<Vec<_>>(), peers[0].notices.iter().map(|n| n.text.chars().take(200).collect::<String>()).collect::<Vec<_>>());
+    assert!(
+        peers[0].told(EDIT_TOO_LARGE_TEXT),
+        "engine annots {:?} unread {:?}, shared {:?}, notices {:?}",
+        eng.annots.len(),
+        eng.unread,
+        peers[0].live.shared().annots.keys().collect::<Vec<_>>(),
+        peers[0].notices.iter().map(|n| n.text.chars().take(200).collect::<String>()).collect::<Vec<_>>()
+    );
     assert_eq!(peers[0].annots_on(0), 0, "the engine was put back");
     assert_eq!(peers[1].annots_on(0), 0, "nothing reached the other editor");
 }

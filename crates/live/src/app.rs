@@ -236,7 +236,12 @@ impl PdfApp<'_> {
     fn restore(&mut self, replica: &mut PdfDoc, t: &Tomb, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
         let pairs = restore_writes(&replica.snapshot(), t);
         let (writes, undo): (Vec<Write>, Vec<KeyWrite>) = pairs.into_iter().unzip();
-        self.write_group(replica, &writes, Some(Group { writes: undo, label: Some(pdfcraft_engine::Label::of(crate::tomb::RESTORE_LABEL)) }), updates)?;
+        self.write_group(
+            replica,
+            &writes,
+            Some(Group { writes: undo, label: Some(pdfcraft_engine::Label::of(crate::tomb::RESTORE_LABEL)) }),
+            updates,
+        )?;
         self.map.tombs.told.remove(t);
         self.map.resync_after = true;
         Ok(())

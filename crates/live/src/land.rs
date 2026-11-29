@@ -71,7 +71,8 @@ pub fn land(doc: &mut Document, snap: &Snapshot, only: Option<&BTreeSet<(RootNam
     if all && let Err(e) = land_pages(doc, snap) {
         out.failed.push(e);
     }
-    let live: HashMap<String, ObjRef> = page_refs(doc).into_iter().map(|(r, id)| (id, r)).filter(|(id, _)| !snap.is_deleted(RootName::Pages, id)).collect();
+    let live: HashMap<String, ObjRef> =
+        page_refs(doc).into_iter().map(|(r, id)| (id, r)).filter(|(id, _)| !snap.is_deleted(RootName::Pages, id)).collect();
     let forms_ids = wants(RootName::Forms);
     let annot_ids = wants(RootName::Annots);
     if let Some(ids) = &forms_ids {
@@ -292,7 +293,8 @@ fn make_widget(doc: &mut Document, e: &Entry, page: ObjRef, props: &annot::Annot
     d.set(b"P".to_vec(), Object::Ref(page));
     d.set(b"Parent".to_vec(), Object::Ref(field));
     let w = doc.add(d);
-    let mut kids = doc.get(field).as_dict().and_then(|f| f.get(b"Kids")).map(|k| doc.resolve(k).as_array().cloned().unwrap_or_default()).unwrap_or_default();
+    let mut kids =
+        doc.get(field).as_dict().and_then(|f| f.get(b"Kids")).map(|k| doc.resolve(k).as_array().cloned().unwrap_or_default()).unwrap_or_default();
     kids.push(Object::Ref(w));
     doc.update_dict(field, |f| f.set(b"Kids".to_vec(), Object::Array(kids))).ok()?;
     Some(w)
@@ -418,12 +420,8 @@ fn attach(doc: &mut Document, r: ObjRef) {
 /// The tab and calculation orders, as id lists from the order keys.
 fn land_orders(doc: &mut Document, snap: &Snapshot) {
     let ordered = |key: &str| -> Vec<FieldId> {
-        let mut keyed: Vec<(&str, &str)> = snap
-            .forms
-            .iter()
-            .filter(|(_, e)| !deleted(e))
-            .filter_map(|(id, e)| Some((e.get(key)?.as_str()?, id.as_str())))
-            .collect();
+        let mut keyed: Vec<(&str, &str)> =
+            snap.forms.iter().filter(|(_, e)| !deleted(e)).filter_map(|(id, e)| Some((e.get(key)?.as_str()?, id.as_str()))).collect();
         keyed.sort_unstable();
         keyed.into_iter().filter_map(|(_, id)| id.parse().ok()).collect()
     };

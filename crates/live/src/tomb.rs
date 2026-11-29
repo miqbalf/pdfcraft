@@ -108,7 +108,10 @@ impl Tombs {
             let name = self.name(by);
             match root {
                 RootName::Pages => {
-                    let mine = self.recent.iter().any(|r| r.root == RootName::Annots && snap.annots.get(&r.id).and_then(|a| a.get(PAGE)).and_then(Value::as_str) == Some(id));
+                    let mine = self
+                        .recent
+                        .iter()
+                        .any(|r| r.root == RootName::Annots && snap.annots.get(&r.id).and_then(|a| a.get(PAGE)).and_then(Value::as_str) == Some(id));
                     if mine {
                         let n = snap.all_pages_in_order().iter().position(|p| p == id).map_or(0, |i| i + 1);
                         out.push(Notice { text: page_kept_text(&name, n), restore: Some(t.clone()) });
@@ -116,7 +119,10 @@ impl Tombs {
                     }
                 }
                 RootName::Annots => {
-                    let replied = self.recent.iter().any(|r| r.root == RootName::Annots && snap.annots.get(&r.id).and_then(|a| a.get("irt")).and_then(Value::as_str) == Some(id));
+                    let replied = self
+                        .recent
+                        .iter()
+                        .any(|r| r.root == RootName::Annots && snap.annots.get(&r.id).and_then(|a| a.get("irt")).and_then(Value::as_str) == Some(id));
                     if replied {
                         out.push(Notice { text: reply_kept_text(&name), restore: Some(t.clone()) });
                         self.told.insert(t);

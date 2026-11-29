@@ -63,7 +63,11 @@ struct UndoHook {
 impl LiveUndoHook for UndoHook {
     fn step(&mut self, redo: bool) -> Option<Label> {
         let label = if redo { self.redo.pop() } else { self.undo.pop() }?;
-        if redo { self.undo.push(label.clone()) } else { self.redo.push(label.clone()) }
+        if redo {
+            self.undo.push(label.clone())
+        } else {
+            self.redo.push(label.clone())
+        }
         self.queue.push(if redo { PdfEdit::Redo } else { PdfEdit::Undo });
         self.pressed.store(true, Ordering::Relaxed);
         Some(label)
@@ -104,7 +108,12 @@ impl<H: Hub> PdfLive<H> {
         session.set_edit_observer(
             doc,
             Some(Box::new(move |ed: &Edited<'_>| {
-                queue.push(PdfEdit::Edited(Box::new(Local { before: ed.before.clone(), after: ed.after.clone(), edit: ed.edit.clone(), scope: ed.scope })));
+                queue.push(PdfEdit::Edited(Box::new(Local {
+                    before: ed.before.clone(),
+                    after: ed.after.clone(),
+                    edit: ed.edit.clone(),
+                    scope: ed.scope,
+                })));
             })),
         );
         live.install_hook(session);

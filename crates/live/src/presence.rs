@@ -33,7 +33,11 @@ fn is_ref_id(s: &str) -> bool {
 }
 
 fn is_annot_id(s: &str) -> bool {
-    is_live_id(s) || is_ref_id(s) || s.strip_prefix('p').and_then(|r| r.split_once('#')).is_some_and(|(p, i)| is_ref_id(&format!("o{p}")) && !i.is_empty() && i.len() <= 6 && i.bytes().all(|b| b.is_ascii_digit()))
+    is_live_id(s)
+        || is_ref_id(s)
+        || s.strip_prefix('p')
+            .and_then(|r| r.split_once('#'))
+            .is_some_and(|(p, i)| is_ref_id(&format!("o{p}")) && !i.is_empty() && i.len() <= 6 && i.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl Presence {

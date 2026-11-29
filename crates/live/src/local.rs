@@ -19,8 +19,8 @@ use pdfcraft_organize::PageId;
 use pdfcraft_organize::live_order::between;
 use serde_json::{Value, json};
 
-use crate::doc::Write;
 use crate::app::EDIT_TOO_LARGE_TEXT;
+use crate::doc::Write;
 use crate::gate::CONTENT_IN_PO_TEXT;
 use crate::kind::Local;
 use crate::read::read_roots;
@@ -142,7 +142,8 @@ pub(crate) fn reorder(before: &[String], after: &[String], held: &dyn Fn(&str) -
     let at: HashMap<&str, usize> = before.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
     let kept: Vec<(usize, usize)> = after.iter().enumerate().filter_map(|(i, id)| Some((i, *at.get(id.as_str())?))).collect();
     let run = lis(&kept.iter().map(|(_, b)| *b).collect::<Vec<_>>());
-    let stable: HashSet<usize> = kept.iter().enumerate().filter(|(k, _)| run.contains(k)).map(|(_, (i, _))| *i).filter(|i| held(&after[*i]).is_some()).collect();
+    let stable: HashSet<usize> =
+        kept.iter().enumerate().filter(|(k, _)| run.contains(k)).map(|(_, (i, _))| *i).filter(|i| held(&after[*i]).is_some()).collect();
     let mut out = Vec::new();
     let mut lo: Option<String> = None;
     for (i, id) in after.iter().enumerate() {
@@ -445,10 +446,13 @@ fn orders(out: &mut Out<'_>, roots: &[RootName], b: &Snapshot, a: &Snapshot, ids
         let held = held_key(ctx.replica, RootName::Outline, POS);
         for p in parents {
             let kids = |s: &Snapshot| -> Vec<String> {
-                tr(RootName::Outline, ordered(&s.outline, POS, |_| true)).into_iter().filter(|id| {
-                    let local = s.outline.keys().find(|k| ids.of(RootName::Outline, k) == *id);
-                    local.is_some_and(|k| parent_of(s, k) == p)
-                }).collect()
+                tr(RootName::Outline, ordered(&s.outline, POS, |_| true))
+                    .into_iter()
+                    .filter(|id| {
+                        let local = s.outline.keys().find(|k| ids.of(RootName::Outline, k) == *id);
+                        local.is_some_and(|k| parent_of(s, k) == p)
+                    })
+                    .collect()
             };
             let (ob, oa) = (kids(b), kids(a));
             if ob == oa {
