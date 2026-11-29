@@ -60,9 +60,21 @@ pub fn land_all(doc: &mut Document, snap: &Snapshot, refs: &mut Refs) -> Result<
 }
 
 /// Land `snap` into `doc`: everything (`only` None), or the entries `only` names. A change to a
-/// page lands everything, since a tombstone hides or shows what is on it.
+/// page lands everything when it changed which pages are in the file (a tombstone hides or shows
+/// what is on it, a new page takes what waits for it); one that only moved, turned or resized
+/// pages leaves every page object as it was, so only the other entries `only` names land (FX2:
+/// landing every comment on each reorder was most of a remote reorder's cost).
 pub fn land(doc: &mut Document, snap: &Snapshot, only: Option<&BTreeSet<(RootName, String)>>, refs: &mut Refs) -> Result<Landing, String> {
-    let all = only.is_none_or(|o| o.iter().any(|(r, _)| *r == RootName::Pages));
+    let pages = only.is_none_or(|o| o.iter().any(|(r, _)| *r == RootName::Pages));
+    let mut out = Landing::default();
+    let before: HashMap<String, ObjRef> =
+        if only.is_some() && pages { page_refs(doc).into_iter().map(|(r, id)| (id, r)).collect() } else { HashMap::new() };
+    if pages && let Err(e) = land_pages(doc, snap) {
+        out.failed.push(e);
+    }
+    let live: HashMap<String, ObjRef> =
+        page_refs(doc).into_iter().map(|(r, id)| (id, r)).filter(|(id, _)| !snap.is_deleted(RootName::Pages, id)).collect();
+    let all = only.is_none() || (pages && live != before);
     let wants = |root: RootName| -> Option<Vec<String>> {
         if all {
             return Some(snap.root(root).keys().cloned().collect());
@@ -70,12 +82,6 @@ pub fn land(doc: &mut Document, snap: &Snapshot, only: Option<&BTreeSet<(RootNam
         let ids: Vec<String> = only.into_iter().flatten().filter(|(r, _)| *r == root).map(|(_, id)| id.clone()).collect();
         (!ids.is_empty()).then_some(ids)
     };
-    let mut out = Landing::default();
-    if all && let Err(e) = land_pages(doc, snap) {
-        out.failed.push(e);
-    }
-    let live: HashMap<String, ObjRef> =
-        page_refs(doc).into_iter().map(|(r, id)| (id, r)).filter(|(id, _)| !snap.is_deleted(RootName::Pages, id)).collect();
     let forms_ids = wants(RootName::Forms);
     let annot_ids = wants(RootName::Annots);
     if let Some(ids) = &forms_ids {

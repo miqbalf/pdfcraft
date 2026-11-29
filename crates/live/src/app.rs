@@ -159,7 +159,12 @@ impl PdfApp<'_> {
                 _ => {}
             }
         }
-        let r = self.session.apply_remote(self.map.doc, &[RemoteScope::Full], |ed| {
+        // Writing an id back changes only the objects it names: the view refresh is the one
+        // their roots need (FX2: a full re-inspection per new comment cost most of a note's
+        // local apply under PX's load).
+        let roots: BTreeSet<(RootName, String)> = mints.iter().map(|m| (m.root, String::new())).collect();
+        let scopes = scopes(Some(&roots));
+        let r = self.session.apply_remote(self.map.doc, &scopes, |ed| {
             let doc = ed.cos_mut();
             for m in &mints {
                 let n = u64::from_str_radix(&m.id, 16).map_err(|e| EditError::Invalid(e.to_string()))?;
@@ -219,13 +224,18 @@ impl PdfApp<'_> {
         let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &self.map.mints };
         let p = plan(&mut ctx, l).map_err(LocalError::Refused)?;
         let mints = p.mints;
+        // Only a write to the pages root can change the page order (FX2: a second full snapshot
+        // per comment was a large part of a note's local apply).
+        let pages = p.writes.iter().any(|w| matches!(w, Write::Put { root: RootName::Pages, .. } | Write::Key { root: RootName::Pages, .. }));
         let group = Group { writes: p.undo, label: Some(l.edit.label()) };
         self.write_group(replica, &p.writes, Some(group), updates)?;
         for t in p.wrote {
             self.map.tombs.wrote(t);
         }
         self.map.mints.extend(mints);
-        self.map.order = replica.snapshot().page_order();
+        if pages {
+            self.map.order = replica.snapshot().page_order();
+        }
         Ok(())
     }
 
