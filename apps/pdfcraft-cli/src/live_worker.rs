@@ -1,0 +1,573 @@
+//! `pdfcraft-cli live-worker`: PdfCraft's document service for live co-editing (PL1 §3).
+//!
+//! The worker loop (the notify endpoint, room tasks, service tickets, checkpoint-then-write saves
+//! with `If-Match`, conflict copies on `412`, heartbeats, closing empty rooms) is
+//! craft-live-worker's, shared by every Craft app. What is PdfCraft's is here:
+//!
+//! - only `.pdf` files are served, a room opens from the base the Nextcloud app pinned for the
+//!   grant, and saves come at most every 10 s after the last edit and at least every 2 minutes;
+//! - **refused at open**, with the reason in the log and told to the editors (a notice, then
+//!   `ended`, so their page goes on without live editing): a file that needs a user password, a
+//!   dynamic XFA form, a signed or certified file (owner answer 3), a damaged file that only a
+//!   full rewrite would save, and a file whose shared state is over [`MAX_SEED_BYTES`];
+//! - **each save** lands the checkpoint's state on the base: the page tree in replica order with
+//!   tombstoned pages left out, every page content package installed (inline, or fetched from the
+//!   room's blob store with the service ticket), then annotations, fields, form design, outline
+//!   and information (`pdfcraft_live::land_all`, which writes `/PCLiveId` on pages and fields and
+//!   `/NM` on annotations). That object graph is laid over the file as last saved and written
+//!   with the engine's `Session::save_bytes`: always an incremental update, so the base, and each
+//!   earlier save, is a byte prefix of the next. Nothing changed: nothing is appended.
+//! - **blobs:** a package that is not in the replica inline is fetched as soon as the room holds
+//!   it. Until every package of the room's state is here the worker reports the room unchanged,
+//!   so no save starts for it; a save that still finds one missing writes the last complete state
+//!   instead, never a page without its content. A failed fetch is tried again with backoff.
+//!
+//! Tickets, tokens and secrets are never logged.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use craft_collab::{Hub, Replica};
+use craft_live::{Access, LiveEditing, SERVICE_UID, uid_of};
+use craft_live_worker::{DocumentService, ENDED_KIND, LiveDocument, NOTICE_KIND, Secret};
+use pdfcraft_engine::{DocId, EditError, RemoteScope, Session};
+use pdfcraft_live::{MAX_SEED_BYTES, PageContent, Pdf, PdfDoc, PdfLive, Refs, Snapshot, install_packages, land_all};
+use pdfcraft_organize::pagepack::{self, MAX_PACKAGE_BYTES};
+use serde_json::{Value, json};
+
+/// Save this long after the last edit (PL1 §3: a PDF save reads and lays over the whole file).
+pub const QUIET_MS: u64 = 10_000;
+/// Save at least this often while edits keep coming.
+pub const MAX_UNSAVED_MS: u64 = 120_000;
+
+/// Why a file is not edited live; each ends with what the editor sees next.
+pub const PASSWORD_TEXT: &str = "This PDF needs a password to open, so it can't be edited live. It opens without live editing.";
+pub const XFA_TEXT: &str = "This PDF is a dynamic XFA form, which can't be edited live. It opens without live editing.";
+pub const SIGNED_TEXT: &str = "This PDF is signed or certified, so it can't be edited live. It opens without live editing.";
+pub const DAMAGED_TEXT: &str =
+    "This PDF is damaged and could only be saved by rewriting all of it, so it can't be edited live. It opens without live editing.";
+
+/// The refusal for a file whose shared state is `n` bytes, over `cap`.
+#[must_use]
+pub fn too_large_text(n: usize, cap: usize) -> String {
+    format!(
+        "This PDF has too many comments, fields or bookmarks to edit live ({} KiB of shared state; at most {} KiB). It opens without live editing.",
+        n.div_ceil(1024),
+        cap / 1024
+    )
+}
+
+/// The app's blob route, under the Nextcloud URL (K3): `GET …/<room>/<sha256>`.
+const BLOB_PATH: &str = "/index.php/apps/craft_office/live/blob";
+/// One blob fetch is given up after this long.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// The first wait after a failed fetch, doubled on each failure up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- blobs -----------------------------------------------------------------------------------
+
+/// Where page content packages too large for the replica are fetched from.
+pub trait BlobFetch: Send + Sync {
+    /// The bytes of blob `sha256` (lowercase hex) of room `room`. The error names no ticket.
+    fn get(&self, room: &str, sha256: &str) -> Result<Vec<u8>, String>;
+}
+
+/// The room's live blob store in the Nextcloud app (K3): `GET` with a service ticket for the
+/// room, minted with the relay secret like the worker's relay ticket.
+pub struct HttpBlobs {
+    base: String,
+    relay_secret: Arc<Secret>,
+    agent: ureq::Agent,
+}
+
+impl HttpBlobs {
+    /// A store under the Nextcloud URL `nextcloud` (already checked by the worker's config).
+    #[must_use]
+    pub fn new(nextcloud: &str, relay_secret: Arc<Secret>) -> HttpBlobs {
+        let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
+        let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_global(Some(FETCH_TIMEOUT))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .new_agent();
+        HttpBlobs { base: nextcloud.trim_end_matches('/').to_owned(), relay_secret, agent }
+    }
+
+    fn url(&self, room: &str, sha256: &str) -> String {
+        format!("{}{BLOB_PATH}/{}/{sha256}", self.base, path_segment(room))
+    }
+}
+
+/// `s` as one URL path segment: unreserved characters and `:` as they are, the rest escaped.
+fn path_segment(s: &str) -> String {
+    use std::fmt::Write as _;
+    s.bytes().fold(String::with_capacity(s.len()), |mut out, b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
+}
+
+fn unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl BlobFetch for HttpBlobs {
+    fn get(&self, room: &str, sha256: &str) -> Result<Vec<u8>, String> {
+        let ticket = craft_live_worker::service_ticket(&self.relay_secret, room, unix_secs())?;
+        let mut reply = self
+            .agent
+            .get(&self.url(room, sha256))
+            .header("Authorization", format!("Craft {ticket}"))
+            .call()
+            .map_err(|e| format!("the blob store did not answer ({})", e.to_string().replace(&ticket, "…")))?;
+        let status = reply.status().as_u16();
+        if status != 200 {
+            // K3's refusals are JSON `{error, message}`: the code is enough for the log.
+            let body = reply.body_mut().with_config().limit(4096).read_to_vec().unwrap_or_default();
+            let code = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                .filter(|c| c.len() <= 32 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            return Err(match code {
+                Some(c) => format!("the blob store answered {status} {c}"),
+                None => format!("the blob store answered {status}"),
+            });
+        }
+        // ureq refuses a body that reaches its limit, so one past the cap lets the cap itself in.
+        reply.body_mut().with_config().limit(MAX_PACKAGE_BYTES as u64 + 1).read_to_vec().map_err(|_| "the blob did not arrive whole".to_owned())
+    }
+}
+
+/// Run `f`, which blocks on the network, off the async worker threads when there are some.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// A page content package the worker needs: PO's `content` entry (`pdfcraft_live::Package`,
+/// read by `PageContent::of` exactly as the editors read it).
+#[derive(Clone, Debug, PartialEq)]
+struct Package {
+    sha256: String,
+    size: usize,
+    /// The bytes, when the package travels in the replica (checked against `sha256`).
+    inline: Option<Arc<Vec<u8>>>,
+}
+
+/// The package page `entry` carries itself (a duplicate of a page names its source instead, and
+/// PO defines that as the source's base content). `None` when there is none, or its inline bytes
+/// are not what it names: the page then keeps its content, as `install_packages` would.
+fn package_of(entry: &pdfcraft_live::Entry) -> Option<Package> {
+    let PageContent::Package(p) = PageContent::of(entry) else { return None };
+    let size = usize::try_from(p.size).ok()?;
+    if p.inline.as_ref().is_some_and(|b| pagepack::sha256_hex(b) != p.sha256) {
+        return None;
+    }
+    Some(Package { sha256: p.sha256, size, inline: p.inline.map(Arc::new) })
+}
+
+/// The packages a worker holds, and when each missing one may be asked for again.
+struct Blobs {
+    fetch: Arc<dyn BlobFetch>,
+    held: HashMap<String, Arc<Vec<u8>>>,
+    /// Per sha: when the next try may go, and the wait after it fails again.
+    retry: HashMap<String, (Instant, Duration)>,
+    first_wait: Duration,
+}
+
+impl Blobs {
+    /// Make every package of `needed` held: inline ones at once, the others fetched from `room`'s
+    /// store (one whose retry is not due yet is skipped unless `now`). The shas still missing.
+    fn ensure(&mut self, room: &str, needed: &[Package], now: bool) -> Vec<String> {
+        let mut missing = Vec::new();
+        for p in needed {
+            if self.held.contains_key(&p.sha256) {
+                continue;
+            }
+            if let Some(b) = &p.inline {
+                self.held.insert(p.sha256.clone(), b.clone());
+                continue;
+            }
+            if !now && self.retry.get(&p.sha256).is_some_and(|(at, _)| Instant::now() < *at) {
+                missing.push(p.sha256.clone());
+                continue;
+            }
+            let got = blocking(|| self.fetch.get(room, &p.sha256));
+            match got {
+                Ok(b) if b.len() == p.size && pagepack::sha256_hex(&b) == p.sha256 => {
+                    self.retry.remove(&p.sha256);
+                    self.held.insert(p.sha256.clone(), Arc::new(b));
+                }
+                other => {
+                    let why = match other {
+                        Ok(_) => "the bytes are not the ones named".to_owned(),
+                        Err(e) => e,
+                    };
+                    let wait = self.retry.get(&p.sha256).map_or(self.first_wait, |(_, w)| (*w * 2).min(RETRY_MAX));
+                    self.retry.insert(p.sha256.clone(), (Instant::now() + wait, wait));
+                    log::warn!("live-worker: doc:{room}: page content {} could not be fetched ({why}); trying again", short(&p.sha256));
+                    missing.push(p.sha256.clone());
+                }
+            }
+        }
+        missing
+    }
+
+    /// Forget every package not in `keep`.
+    fn keep_only(&mut self, keep: &BTreeSet<String>) {
+        self.held.retain(|k, _| keep.contains(k));
+        self.retry.retain(|k, _| keep.contains(k));
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+// ---- the save plan ---------------------------------------------------------------------------
+
+/// What a save writes over the base: the shared state as it is (`land_all` makes a page with a
+/// package blank and follows duplicates to their source's base, lane PO), and the package each
+/// page carries, by page id, installed after it with `install_packages`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Plan {
+    snap: Snapshot,
+    installs: BTreeMap<String, String>,
+}
+
+/// The plan for `snap`, and the packages it needs (deleted pages' too, so a Restore has them).
+fn plan_of(snap: &Snapshot) -> (Plan, Vec<Package>) {
+    let mut plan = Plan { snap: snap.clone(), installs: BTreeMap::new() };
+    let mut needed: Vec<Package> = Vec::new();
+    for (id, e) in &snap.pages {
+        let Some(p) = package_of(e) else { continue };
+        plan.installs.insert(id.clone(), p.sha256.clone());
+        if !needed.iter().any(|n| n.sha256 == p.sha256) {
+            needed.push(p);
+        }
+    }
+    (plan, needed)
+}
+
+// ---- the service -----------------------------------------------------------------------------
+
+/// PdfCraft's document service: PDF files (`.pdf`) only.
+pub struct PdfService {
+    pub blobs: Arc<dyn BlobFetch>,
+    /// The largest shared state a room takes ([`MAX_SEED_BYTES`]; smaller in tests).
+    pub seed_cap: usize,
+    /// The first wait after a failed blob fetch.
+    pub retry_first: Duration,
+}
+
+impl PdfService {
+    #[must_use]
+    pub fn new(blobs: Arc<dyn BlobFetch>) -> PdfService {
+        PdfService { blobs, seed_cap: MAX_SEED_BYTES, retry_first: RETRY_FIRST }
+    }
+}
+
+/// A PDF open in a live session in the worker: the engine session following the room, and what
+/// the saves need. The worker never edits; it only follows the room and saves it.
+pub struct PdfWorkerDoc<H: Hub> {
+    live: PdfLive<H>,
+    session: Session,
+    doc: DocId,
+    /// The room id as the app and the blob store know it (no `doc:` prefix); never a ticket.
+    room: String,
+    /// The pinned base.
+    base: Arc<Vec<u8>>,
+    blobs: Mutex<Blobs>,
+    view: View,
+    /// The last file written, and the plan it was written from.
+    last: Mutex<Saved>,
+}
+
+/// What the room is seen as holding: the newest shared state read, and the newest one whose
+/// packages are all held (what [`LiveDocument::snapshot`] reports).
+struct View {
+    key: (u64, u64),
+    latest: Arc<Snapshot>,
+    ready: Arc<Snapshot>,
+    waiting: bool,
+}
+
+struct Saved {
+    plan: Plan,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// Whether `name` is a PDF (`.pdf`), the only format edited live here.
+fn is_pdf(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    base.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("pdf"))
+}
+
+/// Whether the catalog asks for a certification signature (`/Perms /DocMDP`).
+fn certified(cos: &pdfcraft_cos::Document) -> bool {
+    let Some(root) = cos.root() else { return false };
+    let catalog = cos.get(root);
+    let Some(perms) = catalog.as_dict().and_then(|d| d.get(b"Perms")) else { return false };
+    cos.resolve(perms).as_dict().is_some_and(|p| p.contains(b"DocMDP"))
+}
+
+/// Open `base` in `session` for the worker, or say why it is not edited live.
+fn open_checked(session: &mut Session, name: &str, base: &Arc<Vec<u8>>, seed_cap: usize) -> Result<DocId, String> {
+    use pdfcraft_render::{OpenError, Xfa};
+    match pdfcraft_render::inspect(base.clone(), None) {
+        Err(OpenError::NeedsPassword | OpenError::WrongPassword) => return Err(PASSWORD_TEXT.to_owned()),
+        Err(e) => return Err(format!("the file does not open: {e}")),
+        Ok(info) if info.xfa == Some(Xfa::Dynamic) => return Err(XFA_TEXT.to_owned()),
+        Ok(_) => {}
+    }
+    let doc = session.open(name, None, base.clone(), None).map_err(|e| match e {
+        OpenError::NeedsPassword | OpenError::WrongPassword => PASSWORD_TEXT.to_owned(),
+        e => format!("the file does not open: {e}"),
+    })?;
+    let cos = session.live_cos(doc).ok_or_else(|| "the file opens read-only".to_owned())?;
+    if session.get(doc).is_some_and(pdfcraft_engine::Document::is_signed) || certified(cos) {
+        return Err(SIGNED_TEXT.to_owned());
+    }
+    if cos.reconstructed() || cos.full_save_required() {
+        return Err(DAMAGED_TEXT.to_owned());
+    }
+    let seed = pdfcraft_live::snapshot(cos);
+    let size = PdfDoc::seeded(&seed).map_err(|e| format!("the shared document could not be made: {e}"))?.state_bytes();
+    if size > seed_cap {
+        return Err(too_large_text(size, seed_cap));
+    }
+    Ok(doc)
+}
+
+/// Tell the editors in `room` why the worker leaves it: a notice, then `ended`, which ends their
+/// live session (the page goes on without live editing).
+fn refuse<H: Hub>(mut hub: H, room: &str, why: &str) {
+    for (kind, key) in [(NOTICE_KIND, "text"), (ENDED_KIND, "reason")] {
+        let msg = craft_collab::ClientMsg::Ephemeral { doc: room.to_owned(), kind: kind.to_owned(), payload: json!({ key: why }) };
+        if let Err(e) = hub.send(msg) {
+            log::warn!("live-worker: {room}: the editors could not be told: {e}");
+        }
+    }
+    let _ = hub.poll();
+}
+
+impl DocumentService for PdfService {
+    type Doc<H: Hub> = PdfWorkerDoc<H>;
+
+    fn accepts(&self, file_name: &str) -> bool {
+        is_pdf(file_name)
+    }
+
+    fn refusal(&self, file_name: &str) -> String {
+        format!("only .pdf files are edited live here, not {file_name}")
+    }
+
+    /// Refuses, naming the reason in the log and to the editors, what is never live (see the
+    /// module).
+    fn open<H: Hub>(&self, hub: H, room: &str, file_name: &str, bytes: &[u8]) -> Result<PdfWorkerDoc<H>, String> {
+        let base = Arc::new(bytes.to_vec());
+        let mut session = Session::new();
+        // The worker runs no document scripts: it only follows the room.
+        session.set_javascript(false);
+        let doc = match open_checked(&mut session, file_name, &base, self.seed_cap) {
+            Ok(doc) => doc,
+            Err(why) => {
+                log::warn!("live-worker: {room}: not edited live: {why}");
+                refuse(hub, room, &why);
+                return Err(why);
+            }
+        };
+        let live = PdfLive::start(hub, room, &mut session, doc, SERVICE_UID, Access::Edit).map_err(|e| e.to_string())?;
+        let seed = Arc::new(live.shared());
+        let (plan, _) = plan_of(&seed);
+        let blobs = Blobs { fetch: self.blobs.clone(), held: HashMap::new(), retry: HashMap::new(), first_wait: self.retry_first };
+        Ok(PdfWorkerDoc {
+            live,
+            session,
+            doc,
+            room: room.strip_prefix("doc:").unwrap_or(room).to_owned(),
+            base: base.clone(),
+            blobs: Mutex::new(blobs),
+            view: View { key: (0, 0), latest: seed.clone(), ready: seed, waiting: false },
+            last: Mutex::new(Saved { plan, bytes: base }),
+        })
+    }
+
+    fn cadence(&self) -> (u64, u64) {
+        (QUIET_MS, MAX_UNSAVED_MS)
+    }
+
+    /// Every editor seeds from the base the app pinned when the room opened, so the worker does
+    /// too, and every save is an incremental update of it.
+    fn pinned_base(&self) -> bool {
+        true
+    }
+}
+
+impl<H: Hub> PdfWorkerDoc<H> {
+    /// Read the room's state when it moved, and fetch the packages it needs; the state becomes
+    /// the one reported once they are all here.
+    fn refresh(&mut self) {
+        let generation = self.session.get(self.doc).map_or(0, pdfcraft_engine::Document::edit_generation);
+        let key = (self.live.core().newest_seq(), generation);
+        if key != self.view.key {
+            self.view.key = key;
+            let now = self.live.shared();
+            if now != *self.view.latest {
+                self.view.latest = Arc::new(now);
+            }
+        } else if !self.view.waiting {
+            return;
+        }
+        if Arc::ptr_eq(&self.view.latest, &self.view.ready) {
+            self.view.waiting = false;
+            return;
+        }
+        let (plan, needed) = plan_of(&self.view.latest);
+        let mut blobs = lock(&self.blobs);
+        let missing = blobs.ensure(&self.room, &needed, false);
+        if missing.is_empty() {
+            if *self.view.latest == *self.view.ready {
+                self.view.latest = self.view.ready.clone();
+            } else {
+                self.view.ready = self.view.latest.clone();
+            }
+            if self.view.waiting {
+                log::info!("live-worker: doc:{}: the page content arrived; saving goes on", self.room);
+            }
+            self.view.waiting = false;
+            // Only the packages the room or the file still use are kept.
+            let mut keep: BTreeSet<String> = plan.installs.into_values().collect();
+            keep.extend(lock(&self.last).plan.installs.values().cloned());
+            blobs.keep_only(&keep);
+        } else {
+            if !self.view.waiting {
+                log::warn!("live-worker: doc:{}: waiting for the content of {} page package(s); saving waits for it", self.room, missing.len());
+            }
+            self.view.waiting = true;
+        }
+    }
+
+    /// The base with `plan` landed on it: the object graph a save writes.
+    fn landed(&self, plan: &Plan, blobs: &Blobs) -> Result<pdfcraft_cos::Document, String> {
+        let mut doc = pdfcraft_cos::Document::open(self.base.clone()).map_err(|e| format!("the base does not open: {e}"))?;
+        let landing = land_all(&mut doc, &plan.snap, &mut Refs::default())?;
+        for f in &landing.failed {
+            log::warn!("live-worker: doc:{}: {f}", self.room);
+        }
+        if landing.skipped > 0 {
+            log::info!("live-worker: doc:{}: {} shared entries did not land", self.room, landing.skipped);
+        }
+        if let Some(id) = plan.installs.iter().find(|(_, sha)| !blobs.held.contains_key(*sha)).map(|(id, _)| id) {
+            return Err(format!("page {id}'s content is not here"));
+        }
+        // PO's install (a deleted page is not in the tree: its package waits with it). A package
+        // it refuses leaves that page with the content it had.
+        if let Err(failed) = install_packages(&mut doc, &plan.snap, &mut |sha| blobs.held.get(sha).map(|b| b.to_vec())) {
+            for f in failed {
+                log::warn!("live-worker: doc:{}: {f}; the page keeps the content it had", self.room);
+            }
+        }
+        Ok(doc)
+    }
+}
+
+/// `want` laid over the file `prev` and written as an incremental update of it, through the
+/// engine's own save; the bytes are checked to open again before they are handed out.
+fn append(prev: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Result<Arc<Vec<u8>>, String> {
+    let mut session = Session::new();
+    session.set_javascript(false);
+    let id = session.open(name, None, prev.clone(), None).map_err(|e| format!("the file as last saved does not open: {e}"))?;
+    session
+        .apply_remote(id, &[RemoteScope::Full], |ed| ed.cos_mut().overlay_changes_from(want).map_err(|e| EditError::Invalid(e.to_string())))
+        .map_err(|e| format!("the shared state did not land: {e}"))?;
+    let bytes = session.save_bytes(id).map_err(|e| e.to_string())?;
+    session.check_save(id, &bytes).map_err(|e| format!("the written PDF does not open again: {e}"))?;
+    if !bytes.starts_with(prev) {
+        return Err("the save was not an incremental update of the file".into());
+    }
+    Ok(bytes)
+}
+
+impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
+    type Kind = Pdf;
+    /// The room's shared state whose page packages are all here.
+    type Snapshot = Arc<Snapshot>;
+
+    fn live(&self) -> &LiveEditing<H, Pdf> {
+        self.live.core()
+    }
+
+    fn live_mut(&mut self) -> &mut LiveEditing<H, Pdf> {
+        self.live.core_mut()
+    }
+
+    fn pump(&mut self) -> usize {
+        let peers = self.live.pump(&mut self.session);
+        self.refresh();
+        peers.iter().filter(|p| uid_of(&p.id) != SERVICE_UID).count()
+    }
+
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.view.ready.clone()
+    }
+
+    fn unchanged(&self, a: &Arc<Snapshot>, b: &Arc<Snapshot>) -> bool {
+        Arc::ptr_eq(a, b)
+    }
+
+    fn same(&self, a: &Arc<Snapshot>, b: &Arc<Snapshot>) -> bool {
+        Arc::ptr_eq(a, b) || a == b
+    }
+
+    /// The checkpoint's state landed on the base and written as an incremental update of the
+    /// file as last saved. A package that is still not here makes it write the last complete
+    /// state instead (never a page without its content); the rest follows once it arrives.
+    fn save(&self, state: &[u8], name: &str) -> Result<Vec<u8>, String> {
+        if !is_pdf(name) {
+            return Err(format!("only .pdf files are edited live here, not {name}"));
+        }
+        let snap = PdfDoc::from_state(state).map_err(|e| format!("the checkpoint does not read: {e}"))?.snapshot();
+        let mut blobs = lock(&self.blobs);
+        let (mut plan, needed) = plan_of(&snap);
+        let missing = blobs.ensure(&self.room, &needed, true);
+        if !missing.is_empty() {
+            log::warn!(
+                "live-worker: doc:{}: {} page package(s) are not here; writing the last complete state, the rest follows once they arrive",
+                self.room,
+                missing.len()
+            );
+            let (ready, needed) = plan_of(&self.view.ready);
+            if !blobs.ensure(&self.room, &needed, true).is_empty() {
+                return Err("page content could not be fetched".into());
+            }
+            plan = ready;
+        }
+        let mut last = lock(&self.last);
+        if last.plan == plan {
+            // Nothing changed since the last write: nothing is appended.
+            return Ok(last.bytes.to_vec());
+        }
+        let want = self.landed(&plan, &blobs)?;
+        drop(blobs);
+        let bytes = append(&last.bytes, &want, name)?;
+        log::info!("live-worker: doc:{}: PDF written, state {} bytes, file {} bytes", self.room, state.len(), bytes.len());
+        *last = Saved { plan, bytes: bytes.clone() };
+        Ok(bytes.to_vec())
+    }
+}
