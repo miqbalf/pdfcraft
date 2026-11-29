@@ -103,6 +103,8 @@ pdfcraft-live = { path = "crates/live", version = "0.21.0" }
 # wasm32; `pdfcraft-live/native-hub` turns the socket hub on for the desktop app.
 craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "d006c2c3d682ab7343f408ce35d9eb1e691c2a92", version = "=0.1.0" }
 craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "d006c2c3d682ab7343f408ce35d9eb1e691c2a92", version = "=0.1.0" }
+# The document service of live co-editing (`pdfcraft-cli live-worker`), at the same rev.
+craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "d006c2c3d682ab7343f408ce35d9eb1e691c2a92", version = "=0.1.0" }
 pdfcraft-platform = { path = "crates/platform", version = "0.21.0" }
 pdfcraft-ui-egui = { path = "crates/ui-egui", version = "0.21.0" }
 pdfcraft-automation = { path = "crates/automation", version = "0.21.0", default-features = false }

@@ -55,6 +55,7 @@ macro_rules! mcp_usage {
 
 mod check;
 mod commands;
+mod live_worker;
 mod options;
 mod run;
 mod seal_worker;
@@ -98,6 +99,11 @@ pdfcraft-cli ui     --control FILE <method> [key=value …] [--out shot.png]
 pdfcraft-cli seal-worker --listen 0.0.0.0:9560 --key-file seal.p12 --key-password-file PW_FILE --secret-file HMAC_FILE
                       [--allow-readable-secrets] [--allow-http-tsa] [--insecure-dev-tsa] [--port-file PATH]
                                                            e-sign sealing service (HTTP, HMAC-authenticated); see seal_worker.rs
+pdfcraft-cli live-worker --listen 0.0.0.0:9558 --relay URL --nextcloud URL [--insecure-dev]
+                                                           live co-editing document service for the Craft Office Nextcloud app:
+                                                           follows each live PDF room and saves it back as an incremental update.
+                                                           Secrets from CRAFT_RELAY_SECRET and CRAFT_WORKER_SECRET (32+ bytes);
+                                                           CRAFT_WORKER_MAX_ROOMS caps rooms; --insecure-dev allows http:// (dev only)
 help and feedback: https://github.com/miqbalf/pdfcraft/issues"
 );
 
@@ -150,6 +156,7 @@ fn main() -> ExitCode {
         Some("batch") => batch::run(&args[1..]),
         Some("ui") => ui(&args[1..]),
         Some("seal-worker") => seal_worker::run(&args[1..]),
+        Some("live-worker") => live_worker_cmd(&args[1..]),
         #[cfg(feature = "mcp")]
         Some("mcp") => mcp(&args[1..]),
         #[cfg(not(feature = "mcp"))]
@@ -198,6 +205,32 @@ impl std::fmt::Display for CliError {
 fn stdout_line(line: std::fmt::Arguments<'_>) -> Result<(), CliError> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{line}").and_then(|()| stdout.flush()).map_err(CliError::Stdout)
+}
+
+/// `live-worker --listen ADDR --relay URL --nextcloud URL [--insecure-dev]`: serve live PDF rooms
+/// until listening fails. The secrets come from the environment, never from the command line.
+fn live_worker_cmd(args: &[String]) -> Result<(), CliError> {
+    let (mut listen, mut relay, mut nextcloud, mut insecure_dev) = (None, None, None, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("live-worker: {name} needs a value"));
+        match a.as_str() {
+            "--listen" => listen = Some(value("--listen")?),
+            "--relay" => relay = Some(value("--relay")?),
+            "--nextcloud" => nextcloud = Some(value("--nextcloud")?),
+            "--insecure-dev" => insecure_dev = true,
+            other => return Err(format!("live-worker: unknown argument `{other}`; see pdfcraft-cli --help").into()),
+        }
+    }
+    let need = |v: Option<String>, name: &str| v.ok_or_else(|| format!("live-worker: {name} is required; see pdfcraft-cli --help"));
+    let (listen, relay, nextcloud) = (need(listen, "--listen")?, need(relay, "--relay")?, need(nextcloud, "--nextcloud")?);
+    let relay_secret = std::env::var("CRAFT_RELAY_SECRET").ok();
+    let worker_secret = std::env::var("CRAFT_WORKER_SECRET").ok();
+    let cfg = craft_live_worker::Config::new(&listen, &relay, &nextcloud, insecure_dev, relay_secret.as_deref(), worker_secret.as_deref())
+        .and_then(|cfg| cfg.with_max_rooms(std::env::var("CRAFT_WORKER_MAX_ROOMS").ok().as_deref()))
+        .map_err(|e| format!("live-worker: {e}"))?;
+    let blobs = Arc::new(live_worker::HttpBlobs::new(&cfg.nextcloud, cfg.relay_secret.clone()));
+    craft_live_worker::serve(cfg, live_worker::PdfService::new(blobs)).map_err(|e| format!("live-worker: {e}").into())
 }
 
 fn version() -> Result<(), CliError> {

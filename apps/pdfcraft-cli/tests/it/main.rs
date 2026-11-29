@@ -11,6 +11,7 @@ mod extract;
 mod help;
 mod info_repairs;
 mod info_standards;
+mod live_worker;
 mod mcp_compact;
 mod options;
 mod owner_password;

@@ -33,7 +33,25 @@ hmac = "0.13"
 sha2 = "0.11"
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
 
+# live-worker: PdfCraft's document service for live co-editing (PL1 §3). The worker loop is
+# craft-live-worker's, shared by every Craft app; src/live_worker.rs is PdfCraft's service on it.
+# The collab-craft crates come from miqbalf/collab-craft at one rev, departing from AGENTS.md
+# rule 10 by owner decision (as pdfcraft-live and DeckCraft do). tokio (already in Cargo.lock
+# through craft-live-worker) only to fetch blobs off the worker's async threads.
+pdfcraft-live = { workspace = true }
+pdfcraft-organize = { workspace = true }
+craft-live-worker = { workspace = true }
+craft-live = { workspace = true }
+craft-collab = { workspace = true, features = ["native-hub"] }
+log = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
 [dev-dependencies]
+craft-live = { workspace = true, features = ["test-util"] }
+# The shared worker loop against a fake Nextcloud (tests/it/live_worker.rs); both already in
+# Cargo.lock through craft-live-worker.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
 # Decodes `render` output in tests/it/owner_password.rs.
 craft-image-codecs = { workspace = true }
 
