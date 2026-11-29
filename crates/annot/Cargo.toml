@@ -14,6 +14,11 @@ pdfcraft-fonts = { workspace = true }
 # The usable-quad rule `/QuadPoints` readers share.
 pdfcraft-geom = { workspace = true }
 pdfcraft-model = { workspace = true }
+# Live props as JSON (`live`): peer input, parsed with a size cap.
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# The `/PCPicture` reference live carries (`live::ImageRef`), as the e-sign, OCR and redaction crates hash.
+sha2 = "0.11"
 thiserror = { workspace = true }
 
 [dev-dependencies]
