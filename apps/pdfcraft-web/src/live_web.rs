@@ -183,7 +183,11 @@ impl WebLive {
                 self.on.set(true);
             }
             Err((e, final_)) => {
-                if final_ { self.joining.borrow_mut().refused() } else { self.joining.borrow_mut().failed() }
+                if final_ {
+                    self.joining.borrow_mut().refused()
+                } else {
+                    self.joining.borrow_mut().failed()
+                }
                 self.pending = None;
                 log::error!("pdfcraft-web: live editing did not start: {e}");
                 not_opened(app, &e);
@@ -314,6 +318,10 @@ impl LiveLink for WebLive {
 
     fn busy_pages(&self) -> Vec<(usize, String)> {
         self.inner.as_ref().map(LiveLink::busy_pages).unwrap_or_default()
+    }
+
+    fn loading_pages(&self) -> Vec<usize> {
+        self.inner.as_ref().map(LiveLink::loading_pages).unwrap_or_default()
     }
 
     fn can_undo(&self) -> bool {

@@ -109,9 +109,13 @@ pub fn checked_base(file_url: &str, bytes: &[u8]) -> Result<[u8; 32], &'static s
 /// forged `fileUrl` never sends the ticket elsewhere.
 #[must_use]
 pub fn blob_base(file_url: &str) -> Option<String> {
-        let _ = file_url;
-        None
+    if !file_url.starts_with('/') || file_url.starts_with("//") {
+        return None;
     }
+    let path = file_url.split(['?', '#']).next()?;
+    let at = path.find(BASE_ROUTE)?;
+    Some(format!("{}{BLOB_ROUTE}", &path[..at]))
+}
 
 /// When the window joins a room, as the parent's `live` messages arrive.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -152,7 +156,7 @@ impl Joining {
     /// A `live` message for `room`, with a ticket granting `access`, arrived. `signing`: the page
     /// is in sign or request mode, which takes precedence: it never starts live.
     pub fn message(&mut self, room: &str, access: Access, signing: bool) -> Next {
-        if false && signing {
+        if signing && !matches!(self, Joining::Joined(..)) {
             *self = Joining::Refused;
             return Next::Ignore;
         }
@@ -188,9 +192,8 @@ impl Joining {
 /// the page stopped renewing, so the next reconnect will be refused.
 #[must_use]
 pub fn ticket_expired(last: f64, now: f64) -> bool {
-        let _ = (last, now);
-        false
-    }
+    now - last >= TICKET_LIFE_MS
+}
 
 /// Whether the page should warn before the tab closes. While live the document service saves
 /// the file, so only edits the relay has not confirmed count.
@@ -335,8 +338,7 @@ mod tests {
     #[test]
     fn a_refused_live_message_marks_the_window_without_quoting_it() {
         let asked = std::cell::Cell::new(false);
-        let Err(error) = craft_web_host::live::LiveMessage::parse(r#"{"type":"live","ticket":"t","relayUrl":"http://not-ws","room":"r"}"#)
-        else {
+        let Err(error) = craft_web_host::live::LiveMessage::parse(r#"{"type":"live","ticket":"t","relayUrl":"http://not-ws","room":"r"}"#) else {
             panic!("refused")
         };
         assert_eq!(note_refused(&asked, &error), Refusal::Unusable);

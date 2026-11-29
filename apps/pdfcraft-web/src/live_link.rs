@@ -36,7 +36,19 @@ pub struct Linked<H: Hub> {
 
 impl<H: Hub> Linked<H> {
     pub fn new(live: PdfLive<H>, doc: DocId, wall: Box<dyn FnMut() -> String>) -> Linked<H> {
-        Linked { live, doc, tombs: BTreeMap::new(), next_token: 1, notices: Vec::new(), peers: Vec::new(), ids: Vec::new(), saved: None, wall, sent: None, editing: None }
+        Linked {
+            live,
+            doc,
+            tombs: BTreeMap::new(),
+            next_token: 1,
+            notices: Vec::new(),
+            peers: Vec::new(),
+            ids: Vec::new(),
+            saved: None,
+            wall,
+            sent: None,
+            editing: None,
+        }
     }
 
     pub fn live(&self) -> &PdfLive<H> {
@@ -49,7 +61,8 @@ impl<H: Hub> Linked<H> {
 
     /// The page renewed the ticket: the hub's next link and the blob store take it.
     pub fn renew(&mut self, ticket: &str) {
-        let _ = ticket;
+        self.live.core_mut().hub_mut().set_token(ticket.to_owned());
+        self.live.set_blob_ticket(ticket);
     }
 
     /// Who else is here, for the page's `live-state`.
@@ -132,7 +145,10 @@ impl<H: Hub> LiveLink for Linked<H> {
     }
 
     fn delete_pages(&mut self, pages: &[usize]) {
-        let _ = pages;
+        let ids = self.page_ids(pages);
+        if !ids.is_empty() {
+            self.live.delete_pages(ids);
+        }
     }
 
     fn restore(&mut self, token: u64) {
@@ -180,6 +196,11 @@ impl<H: Hub> LiveLink for Linked<H> {
 
     fn busy_pages(&self) -> Vec<(usize, String)> {
         self.ids.iter().enumerate().filter_map(|(i, id)| self.live.page_busy(id).map(|why| (i, why))).collect()
+    }
+
+    fn loading_pages(&self) -> Vec<usize> {
+        let loading = self.live.loading_pages();
+        self.ids.iter().enumerate().filter(|(_, id)| loading.contains(id)).map(|(i, _)| i).collect()
     }
 
     fn can_undo(&self) -> bool {

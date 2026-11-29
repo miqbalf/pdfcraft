@@ -1325,12 +1325,14 @@ version = "0.1.0"
 source = "git+https://github.com/miqbalf/collab-craft?rev=d006c2c3d682ab7343f408ce35d9eb1e691c2a92#d006c2c3d682ab7343f408ce35d9eb1e691c2a92"
 dependencies = [
  "base64 0.23.1",
+ "js-sys",
  "log",
  "rust_socketio",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "wasm-bindgen",
  "yrs",
 ]
 
@@ -5710,6 +5712,7 @@ dependencies = [
  "pdfcraft-fonts",
  "pdfcraft-model",
  "pdfcraft-ocr",
+ "pdfcraft-organize",
  "pdfcraft-platform",
  "pdfcraft-render",
  "pdfcraft-xfa",
@@ -5738,13 +5741,20 @@ dependencies = [
 name = "pdfcraft-web"
 version = "0.21.1"
 dependencies = [
+ "base64 0.23.1",
+ "craft-collab",
+ "craft-live",
  "craft-web-api",
  "craft-web-host",
  "eframe",
  "egui",
  "js-sys",
+ "log",
+ "pdfcraft-engine",
+ "pdfcraft-live",
  "pdfcraft-ui-egui",
  "serde_json",
+ "sha2 0.11.1",
  "wasm-bindgen-futures",
  "web-sys",
 ]

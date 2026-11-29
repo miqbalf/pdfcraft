@@ -40,6 +40,8 @@ pub const NOTHING_OF_MINE_TEXT: &str = "Nothing of yours to undo";
 pub const NOTHING_TO_REDO_TEXT: &str = "Nothing of yours to redo";
 /// The badge on a page thumbnail another editor is editing: `{name}`.
 pub const EDITING_BADGE_TEXT: &str = "{name} is editing";
+/// Over a page whose newest content is still being fetched: `{page}`.
+pub const LOADING_PAGE_TEXT: &str = "Loading page {page}…";
 /// Takes a notice away.
 pub const DISMISS_TEXT: &str = "Dismiss";
 /// The button on a notice about something deleted (the same label as the engine's Undo step).
@@ -214,6 +216,10 @@ pub trait LiveLink {
     fn peers(&self) -> Vec<LivePeer>;
     /// Pages another editor holds, with "Bob is editing page 3".
     fn busy_pages(&self) -> Vec<(usize, String)>;
+    /// Pages whose newest content is still being fetched: drawn as "Loading page N…".
+    fn loading_pages(&self) -> Vec<usize> {
+        Vec::new()
+    }
     fn can_undo(&self) -> bool;
     fn can_redo(&self) -> bool;
     /// Tell the others where this editor is.
@@ -226,9 +232,17 @@ pub struct ViewMarks {
     pub peers: Vec<LivePeer>,
     /// Page index → "Bob is editing page 3".
     pub busy: Vec<(usize, String)>,
+    /// Pages whose newest content is still on its way.
+    pub loading: Vec<usize>,
 }
 
 impl ViewMarks {
+    /// The placeholder over page `i` while its newest content is still on its way.
+    #[must_use]
+    pub fn loading_text(&self, i: usize) -> Option<String> {
+        self.loading.contains(&i).then(|| crate::i18n::fmt(tl!(LOADING_PAGE_TEXT), &[("page", &(i + 1).to_string())]))
+    }
+
     /// The badge for page `i`'s thumbnail: whoever is editing it.
     #[must_use]
     pub fn badge(&self, i: usize) -> Option<String> {
@@ -274,8 +288,46 @@ impl PdfCraftApp {
     /// the live document when it changed, keeps its notices, and says where this editor is.
     pub fn live_link_frame(&mut self) {
         let Some(mut link) = self.live_link.take() else { return };
-        let _ = link.frame(self);
-        self.live_link = Some(link);
+        let before = link.doc().and_then(|id| self.session.get(id)).map(|d| d.edit_generation());
+        let tick = link.frame(self);
+        if !tick.keep {
+            self.live_marks_clear();
+            return;
+        }
+        if self.live_link.is_none() {
+            self.live_link = Some(link);
+        }
+        let Some(link) = self.live_link.as_mut() else { return };
+        let notices = link.take_notices();
+        let marks = ViewMarks { peers: link.peers(), busy: link.busy_pages(), loading: link.loading_pages() };
+        let id = link.doc();
+        let after = id.and_then(|id| self.session.get(id)).map(|d| d.edit_generation());
+        let mut repaint = tick.changed || !notices.is_empty();
+        self.live_notices.extend(notices);
+        if let Some(id) = id {
+            // Another editor's change landed: every view of the document starts from it, at
+            // the same place, and the window shows it now, without waiting for input.
+            if before.is_some()
+                && after != before
+                && let Some(doc) = self.session.get(id)
+            {
+                for v in self.views.iter_mut().filter(|v| v.id == id) {
+                    v.document_changed(&doc.info);
+                }
+                repaint = true;
+            }
+            for v in self.views.iter_mut() {
+                v.live = if v.id == id { marks.clone() } else { ViewMarks::default() };
+            }
+        }
+        self.live_send_here();
+        if let Some(ctx) = &self.ctx {
+            if repaint {
+                ctx.request_repaint();
+            }
+            // The link is pumped from `logic`: ask for a pass at least this often.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 
     fn live_marks_clear(&mut self) {
@@ -289,14 +341,18 @@ impl PdfCraftApp {
         let Some(id) = self.live_doc() else { return };
         let Some(view) = self.active.and_then(|i| self.views.get(i)).filter(|v| v.id == id) else { return };
         let info = self.session.get(id).map(|d| &d.info);
-        let annot = view.comments.selected.and_then(|(page, index)| {
-            info?.annotations.iter().find(|a| a.page == page && a.index == index).and_then(|a| a.name.clone())
-        });
+        let annot = view
+            .comments
+            .selected
+            .and_then(|(page, index)| info?.annotations.iter().find(|a| a.page == page && a.index == index).and_then(|a| a.name.clone()));
         let (page, at) = match view.live_pointer(info) {
             Some((page, at)) => (page, Some(at)),
             None => (view.current, None),
         };
-        let here = LiveHere { page, at, annot, editing: view.line_editor.is_some() };
+        // A text box open on the page, or objects picked with Edit text & images: the page's lock
+        // is held while either lasts.
+        let editing = view.line_editor.is_some() || (self.quick_tool == crate::QuickTool::EditText && view.objects.count() > 0);
+        let here = LiveHere { page, at, annot, editing };
         if let Some(link) = self.live_link.as_mut() {
             link.here(&here);
         }
@@ -305,20 +361,64 @@ impl PdfCraftApp {
     /// What becomes of `edit` to document `id`: `None` when it runs as usual (not live, or a
     /// lock-free edit), `Some(applied)` when the link took it or refused it.
     pub(crate) fn live_route(&mut self, id: DocId, edit: &Edit) -> Option<bool> {
-        let _ = (id, edit);
-        None
+        let link = self.live_link.as_mut().filter(|l| l.doc() == Some(id))?;
+        let gate = link.gate(edit);
+        match gate {
+            LiveGate::Refused(why) => {
+                self.notify(tl!(&why).to_owned());
+                Some(false)
+            }
+            LiveGate::Ordered => match link.run_content(edit.clone()) {
+                Ok(()) => Some(true),
+                Err(why) => {
+                    self.notify(tl!(&why).to_owned());
+                    Some(false)
+                }
+            },
+            LiveGate::Free => match edit {
+                // Live saves are incremental: a page delete is a tombstone, never the engine's own.
+                Edit::DeletePages { pages } => {
+                    link.delete_pages(pages);
+                    Some(true)
+                }
+                _ => None,
+            },
+        }
     }
 
     /// Why `spec` is greyed out on the live document now, or `None`.
     pub(crate) fn live_command_refusal(&self, spec: &CommandSpec) -> Option<String> {
-        let _ = spec;
-        None
+        let link = self.live_link.as_ref()?;
+        let (_, id) = self.active_ids()?;
+        if link.doc() != Some(id) {
+            return None;
+        }
+        use pdfcraft_engine::commands::Needs;
+        match spec.needs {
+            Needs::Undo => return (!link.can_undo()).then(|| tl!(NOTHING_OF_MINE_TEXT).to_owned()),
+            Needs::Redo => return (!link.can_redo()).then(|| tl!(NOTHING_TO_REDO_TEXT).to_owned()),
+            _ => {}
+        }
+        let changes = crate::live_view::changes_document(spec.needs);
+        if changes && let Some(why) = link.not_editable() {
+            return Some(tl!(&why).to_owned());
+        }
+        let class = command_class(spec.id)?;
+        let pages: Vec<usize> = match class {
+            CommandClass::ContentAll => (0..self.session.get(id).map_or(0, |d| d.info.pages.len())).collect(),
+            _ => self.active.and_then(|i| self.views.get(i)).map(|v| v.target_pages()).unwrap_or_default(),
+        };
+        link.command_refusal(class, &pages).map(|why| tl!(&why).to_owned())
     }
 
     /// Restore what live notice `i` is about, and take the notice away.
     pub fn live_restore(&mut self, i: usize) {
-        if i < self.live_notices.len() {
-            self.live_notices.remove(i);
+        if i >= self.live_notices.len() {
+            return;
+        }
+        let notice = self.live_notices.remove(i);
+        if let (Some(token), Some(link)) = (notice.restore, self.live_link.as_mut()) {
+            link.restore(token);
         }
     }
 
@@ -405,6 +505,11 @@ pub(crate) fn changes_document(needs: pdfcraft_engine::commands::Needs) -> bool 
 /// Paint the other editors on the pages drawn this frame: a pointer with their name, and an
 /// outline round the comment they have selected. Only painted: nothing here reads or takes input.
 pub(crate) fn paint_peers(painter: &egui::Painter, marks: &ViewMarks, pages: &[(usize, crate::canvas::PageXform)], info: &pdfcraft_render::DocInfo) {
+    for (i, xf) in pages {
+        let Some(text) = marks.loading_text(*i) else { continue };
+        painter.rect_filled(xf.rect, CornerRadius::ZERO, Color32::from_black_alpha(96));
+        painter.text(xf.rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(16.0), Color32::WHITE);
+    }
     for p in &marks.peers {
         let Some(page) = p.page else { continue };
         let Some((_, xf)) = pages.iter().find(|(i, _)| *i == page) else { continue };
@@ -458,6 +563,7 @@ pub(crate) mod fake {
         pub notices: Vec<LiveNotice>,
         pub remote: Rc<RefCell<Vec<Remote>>>,
         pub peers: Vec<LivePeer>,
+        pub loading: Vec<usize>,
     }
 
     impl FakeLink {
@@ -471,6 +577,7 @@ pub(crate) mod fake {
                 notices: Vec::new(),
                 remote: Rc::default(),
                 peers: Vec::new(),
+                loading: Vec::new(),
             }
         }
     }
@@ -501,9 +608,7 @@ pub(crate) mod fake {
                 CommandClass::Never(r) => Some(r.text().to_owned()),
                 CommandClass::NotShared => Some("not shared".into()),
                 CommandClass::NewPages => Some("new pages".into()),
-                CommandClass::Content | CommandClass::ContentAll => {
-                    self.busy.iter().find(|(p, _)| pages.contains(p)).map(|(_, why)| why.clone())
-                }
+                CommandClass::Content | CommandClass::ContentAll => self.busy.iter().find(|(p, _)| pages.contains(p)).map(|(_, why)| why.clone()),
             }
         }
         fn not_editable(&self) -> Option<String> {
@@ -530,6 +635,9 @@ pub(crate) mod fake {
         }
         fn busy_pages(&self) -> Vec<(usize, String)> {
             self.busy.clone()
+        }
+        fn loading_pages(&self) -> Vec<usize> {
+            self.loading.clone()
         }
         fn can_undo(&self) -> bool {
             self.can_undo
@@ -692,6 +800,7 @@ mod tests {
         let (mut app, doc, _) = app_with(|doc| {
             let mut link = FakeLink::new(doc);
             link.peers = vec![LivePeer { name: "Bob".into(), color_seed: 3, page: Some(0), at: Some([10.0, 20.0]), annot_rect: None, editing: true }];
+            link.loading = vec![1];
             link
         });
         app.open_bytes("other.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
@@ -700,6 +809,8 @@ mod tests {
         assert_eq!(live.live.peers.len(), 1);
         assert_eq!(live.live.badge(0).as_deref(), Some("Bob is editing"));
         assert_eq!(live.live.badge(1), None);
+        assert!(live.live.loading_text(1).is_some_and(|t| t.contains('2')), "page 2's content is on its way");
+        assert_eq!(live.live.loading_text(0), None);
         assert!(app.views.iter().filter(|v| v.id != doc).all(|v| v.live.peers.is_empty()), "other documents show no one");
     }
 }

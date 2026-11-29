@@ -396,6 +396,8 @@ mod web {
         let init = web_sys::RequestInit::new();
         init.set_method(if body.is_some() { "PUT" } else { "GET" });
         init.set_credentials(web_sys::RequestCredentials::Omit);
+        // The request carries the ticket: never follow a redirect with it (the fetch fails instead).
+        init.set_redirect(web_sys::RequestRedirect::Error);
         let headers = web_sys::Headers::new().map_err(js_err)?;
         headers.set("Authorization", &auth).map_err(js_err)?;
         if let Some(b) = &body {
