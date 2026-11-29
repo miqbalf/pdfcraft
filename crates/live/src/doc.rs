@@ -8,13 +8,14 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_collab::replica::{REMOTE, UNTRACKED, integrate, to_any, to_json};
+use craft_collab::replica::{REMOTE, UNTRACKED, integrate, to_any};
 use craft_collab::yrs::types::{Event, PathSegment};
-use craft_collab::yrs::{DeepObservable, Doc, GetString, Map, MapPrelim, MapRef, Out, ReadTxn, Text, TextPrelim, Transact, TransactionMut};
+use craft_collab::yrs::{Any, DeepObservable, Doc, GetString, Map, MapPrelim, MapRef, Out, ReadTxn, Text, TextPrelim, Transact, TransactionMut};
 use craft_collab::{LiveError, Replica, YReplica};
 use serde_json::Value;
 
-use crate::schema::{Entry, MAX_ID_LEN, Root, RootName, Snapshot, is_text_key};
+use crate::blob::{b64_decode, b64_encode};
+use crate::schema::{CONTENT, Entry, MAX_ID_LEN, Root, RootName, Snapshot, is_text_key};
 
 const OBSERVER: &str = "pdfcraft-live/changes";
 
@@ -73,10 +74,30 @@ fn seen_in(txn: &TransactionMut, e: &Event, root: RootName) -> Vec<PdfChange> {
     }
 }
 
+/// A stored value as JSON. Bytes (a page's inline content package, lane PO) read as base64 text,
+/// so a snapshot stays one string per package rather than a number per byte.
+fn json_of(a: &Any) -> Value {
+    match a {
+        Any::Buffer(b) => Value::String(b64_encode(b)),
+        Any::Array(items) => Value::Array(items.iter().map(json_of).collect()),
+        Any::Map(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), json_of(v))).collect()),
+        other => craft_collab::replica::to_json(other),
+    }
+}
+
+/// A page's `content` as stored: a package's `inline` base64 text goes in as bytes.
+fn content_any(v: &Value) -> Any {
+    let Value::Object(m) = v else { return to_any(v) };
+    let Some(bytes) = m.get(crate::content::INLINE).and_then(Value::as_str).and_then(b64_decode) else { return to_any(v) };
+    let mut out: std::collections::HashMap<String, Any> = m.iter().map(|(k, x)| (k.clone(), to_any(x))).collect();
+    out.insert(crate::content::INLINE.to_owned(), Any::Buffer(bytes.into()));
+    Any::Map(Arc::new(out))
+}
+
 /// A value read from an entry key.
 fn read_out<T: ReadTxn>(txn: &T, o: Out) -> Value {
     match o {
-        Out::Any(a) => to_json(&a),
+        Out::Any(a) => json_of(&a),
         Out::YText(t) => Value::String(t.get_string(txn)),
         _ => Value::Null,
     }
@@ -92,6 +113,9 @@ fn put_value(txn: &mut TransactionMut, entry: &MapRef, root: RootName, key: &str
         Value::String(s) if is_text_key(root, key) => {
             let t = entry.insert(txn, key, TextPrelim::new(""));
             t.insert(txn, 0, s);
+        }
+        v if root == RootName::Pages && key == CONTENT => {
+            entry.insert(txn, key, content_any(v));
         }
         v => {
             entry.insert(txn, key, to_any(v));

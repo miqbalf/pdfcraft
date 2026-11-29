@@ -808,6 +808,11 @@ fn form_pdf() -> Vec<u8> {
         "<< /FT /Btn /T (pick) /Ff 32768 /Kids [7 0 R] >>",
         "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [10 50 30 70] /P 3 0 R >>",
     ];
+    pdf_of(&objs)
+}
+
+/// A PDF of the given object bodies (1-based), with a classic cross-reference table.
+fn pdf_of(objs: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut at = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -945,23 +950,6 @@ fn live_peer_entries_and_presence_survive_hostile_input() {
     assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }
 
-/// A PDF of the given object bodies (1-based), with a classic cross-reference table.
-fn pdf_of(objs: &[&str]) -> Vec<u8> {
-    let mut out = b"%PDF-1.7\n".to_vec();
-    let mut at = Vec::new();
-    for (i, o) in objs.iter().enumerate() {
-        at.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-    for a in at {
-        out.extend_from_slice(format!("{a:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-    out
-}
-
 /// A live page content package (`pagepack::install`) arrives from a peer or the blob store: any
 /// bytes at all must come back as `Ok` or a refusal, never a panic, and a refusal must leave the
 /// document unchanged. Packaging a page of a hostile file must not panic either.
@@ -1055,4 +1043,47 @@ fn page_content_packages_survive_hostile_input() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A page's `content` from a peer (lane PO): every zoo value, whole or as each key of a content
+/// package (and inline bytes that are no PDF), is read and installed (the worker's save) with no
+/// panic; a package that does not match its name is never installed.
+#[test]
+fn live_page_content_values_survive_hostile_input() {
+    use pdfcraft_live::{PageContent, Refs, install_packages, land_all, snapshot};
+
+    let bytes = Arc::new(form_pdf());
+    let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+    let good = snapshot(&open());
+    let page = good.pages.keys().next().cloned().expect("a page");
+    let sha = "a".repeat(64);
+    let mut values = Vec::new();
+    for bad in zoo() {
+        values.push(bad.clone());
+        for key in ["rev", "sha256", "size", "inline", "dup"] {
+            let mut m = serde_json::json!({ "rev": 1, "sha256": sha, "size": 3, "inline": "AQID" });
+            m[key] = bad.clone();
+            values.push(m);
+        }
+    }
+    let mut failures = Vec::new();
+    for v in values {
+        let short = v.to_string().chars().take(120).collect::<String>();
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut snap = good.clone();
+            snap.pages.get_mut(&page).expect("page").insert("content".into(), v.clone());
+            let _ = PageContent::of(&snap.pages[&page]);
+            let mut d = open();
+            let _ = land_all(&mut d, &snap, &mut Refs::default());
+            let before = d.modified_objects();
+            let _ = install_packages(&mut d, &snap, &mut |_| Some(vec![1, 2, 3]));
+            before == d.modified_objects()
+        }));
+        match r {
+            Err(_) => failures.push(format!("panic on {short}")),
+            Ok(false) => failures.push(format!("a package that does not match its name was installed: {short}")),
+            Ok(true) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }

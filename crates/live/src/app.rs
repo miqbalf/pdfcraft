@@ -47,6 +47,10 @@ pub(crate) struct Mapping {
     pub echoed: HashMap<String, [f64; 4]>,
     /// The live page ids in order, for carets.
     pub order: Vec<String>,
+    /// Content Undo and Redo steps taken, to run as ordered edits (lane PO): (redo, step).
+    pub content_history: Vec<(bool, Group)>,
+    /// A content edit's writes were refused.
+    pub publish_failed: bool,
 }
 
 impl Mapping {
@@ -67,6 +71,8 @@ impl Mapping {
             echo: Vec::new(),
             echoed: HashMap::new(),
             order: Vec::new(),
+            content_history: Vec::new(),
+            publish_failed: false,
         }
     }
 
@@ -204,8 +210,10 @@ impl PdfApp<'_> {
     }
 
     fn edited(&mut self, replica: &mut PdfDoc, l: &crate::kind::Local, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
-        if let Gate::Refused(why) = gate(&l.edit) {
-            return Err(LocalError::Refused(why));
+        match gate(&l.edit) {
+            Gate::Refused(why) => return Err(LocalError::Refused(why)),
+            Gate::Ordered => return Err(LocalError::Refused(crate::content::ORDERED_TEXT.to_owned())),
+            _ => {}
         }
         let snap = replica.snapshot();
         let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &self.map.mints };
@@ -223,6 +231,11 @@ impl PdfApp<'_> {
 
     fn history(&mut self, replica: &mut PdfDoc, redo: bool, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
         let Some(g) = self.map.undo.take(redo) else { return Ok(()) };
+        // A content step runs under its pages' locks, from the pump (lane PO).
+        if crate::content::is_content_group(&g) {
+            self.map.content_history.push((redo, g));
+            return Ok(());
+        }
         let ran = run(&replica.snapshot(), &g);
         if ran.skipped > 0 {
             self.map.notices.push(Notice { text: UNDO_SKIPPED_TEXT.to_owned(), restore: None });
@@ -281,6 +294,29 @@ impl PdfApp<'_> {
         self.write_group(replica, &writes, None, updates)
     }
 
+    fn publish(&mut self, replica: &mut PdfDoc, p: &crate::content::Publish, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
+        for chunk in &p.chunks {
+            if let Err(e) = self.write_group(replica, chunk, None, updates) {
+                self.map.publish_failed = true;
+                return Err(e);
+            }
+            if self.map.partial {
+                self.map.publish_failed = true;
+                return Ok(());
+            }
+        }
+        if let Some(g) = &p.undo {
+            self.map.undo.record(g.clone());
+        }
+        if let Some((redo, inverse)) = &p.history {
+            self.map.undo.done(*redo, inverse.clone());
+        }
+        if p.resync {
+            self.map.resync_after = true;
+        }
+        Ok(())
+    }
+
     fn local_inner(&mut self, replica: &mut PdfDoc, edits: &[PdfEdit]) -> Result<Vec<Vec<u8>>, LocalError> {
         let mut updates = Vec::new();
         let mut after_history = false;
@@ -303,6 +339,7 @@ impl PdfApp<'_> {
                 PdfEdit::Restore(t) => self.restore(replica, t, &mut updates)?,
                 PdfEdit::DeletePages(ids) => self.delete_pages(replica, ids, &mut updates)?,
                 PdfEdit::Echo(rects) => self.echo(replica, rects, &mut updates)?,
+                PdfEdit::Publish(p) => self.publish(replica, p, &mut updates)?,
             }
             if self.map.partial {
                 break;
