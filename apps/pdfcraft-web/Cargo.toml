@@ -20,8 +20,22 @@ craft-web-host = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "glow", "persistence", "accesskit"] }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 serde_json = { workspace = true }
+# Live editing (lane PE): the session, the engine edits it gates, the hub it runs on.
+pdfcraft-live = { workspace = true }
+pdfcraft-engine = { workspace = true }
+# miqbalf/collab-craft at the workspace's one rev, departing from AGENTS.md rule 10 by owner decision.
+craft-collab = { workspace = true }
+log = { workspace = true }
+# Reads a live ticket's claims and checks the base file's hash (`live_ticket`); already in Cargo.lock.
+base64 = "0.23"
+sha2 = "0.11"
+
+[dev-dependencies]
+craft-live = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser's hub over the page's socket.io-client (`live_web`).
+craft-collab = { workspace = true, features = ["web-hub"] }
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Location", "Url", "UrlSearchParams", "Response", "Event", "MessageEvent", "EventTarget", "CustomEvent", "CustomEventInit"] }
 js-sys = "0.3"

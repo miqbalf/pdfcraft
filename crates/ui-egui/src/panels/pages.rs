@@ -166,6 +166,13 @@ pub(super) fn pages(
             if let Some(tex) = view.thumb(i) {
                 ui.painter().image(tex.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
+            // Live: whoever is editing this page, on its thumbnail.
+            if let Some(badge) = view.live.badge(i) {
+                let galley = ui.painter().layout(badge, theme::medium(11.0), t.accent_text, pr.width() - 8.0);
+                let back = Rect::from_min_size(pr.left_bottom() - vec2(0.0, galley.size().y + 4.0), vec2(pr.width(), galley.size().y + 4.0));
+                ui.painter().rect_filled(back, CornerRadius::ZERO, t.accent_soft);
+                ui.painter().galley(back.min + vec2(4.0, 2.0), galley, t.accent_text);
+            }
             ui.painter().rect_stroke(
                 pr,
                 CornerRadius::ZERO,

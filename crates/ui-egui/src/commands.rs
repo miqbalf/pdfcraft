@@ -87,6 +87,13 @@ impl PdfCraftApp {
         if !self.esign_allows(spec) {
             return false;
         }
+        // Live: greyed out with its reason, and Undo and Redo follow my own changes only.
+        if self.live_command_refusal(spec).is_some() {
+            return false;
+        }
+        if matches!(spec.needs, commands::Needs::Undo | commands::Needs::Redo) && self.active_ids().is_some_and(|(_, id)| self.is_live(id)) {
+            return true;
+        }
         // Undo and Redo act on the Combine files list while its tab shows.
         if self.combine_showing() && matches!(spec.needs, commands::Needs::Undo | commands::Needs::Redo) {
             return self.combine_can_undo(spec.needs == commands::Needs::Undo);
@@ -134,6 +141,9 @@ impl PdfCraftApp {
     fn disabled_reason(&self, spec: &CommandSpec) -> String {
         if !self.esign_allows(spec) {
             return tl!("This document is open for signing and can't be changed").to_string();
+        }
+        if let Some(why) = self.live_command_refusal(spec) {
+            return why;
         }
         match spec.needs {
             commands::Needs::Undo => tl!("Nothing to undo").to_string(),

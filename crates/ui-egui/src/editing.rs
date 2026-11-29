@@ -180,6 +180,11 @@ impl PdfCraftApp {
             self.notify_tr("This document is open for signing and can't be changed");
             return false;
         }
+        // While live: content under its page locks, deletes as tombstones, the rest refused
+        // with why (`live_view`).
+        if let Some(done) = self.live_route(id, &edit) {
+            return done;
+        }
         // Taken whatever happens to this edit, so it never carries over to another.
         let across_pages = std::mem::take(&mut self.views[i].marks_across_pages).filter(|_| annotated_pages(&edit).is_some());
         let label = edit.label();

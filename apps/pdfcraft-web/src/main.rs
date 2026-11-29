@@ -6,6 +6,12 @@
 #[cfg(any(target_arch = "wasm32", test))]
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
+mod live_link;
+#[cfg(any(target_arch = "wasm32", test))]
+mod live_ticket;
+#[cfg(target_arch = "wasm32")]
+mod live_web;
+#[cfg(any(target_arch = "wasm32", test))]
 mod sign_host;
 
 #[cfg(target_arch = "wasm32")]
@@ -51,7 +57,8 @@ fn main() {
                     }
                     // eframe never raises a close request on a browser reload or tab close, so `guard_quit` never
                     // prompts; ask the browser to confirm instead while a document has unsaved work or an OCR review is open (#812).
-                    warn_before_unload(app.unsaved_flag.clone());
+                    let live_on: std::rc::Rc<std::cell::Cell<bool>> = std::rc::Rc::default();
+                    warn_before_unload(app.unsaved_flag.clone(), live_on.clone());
                     // Host modes (`host` below, over `craft-web-host`): `?host=parent`, a
                     // same-origin page embedding PdfCraft in an iframe (such as the Nextcloud
                     // app), or `data-host="page"` on the canvas, a host that runs the module in
@@ -65,9 +72,10 @@ fn main() {
                             app.comment_prefs.author = author.chars().take(200).collect();
                         }
                         bridge.listen(app.startup_inbox.clone(), app.host_saves.clone(), app.host_shares.clone(), cc.egui_ctx.clone());
-                        app.host_save = Some(bridge.save_fn());
+                        let asked: std::rc::Rc<std::cell::Cell<bool>> = std::rc::Rc::default();
+                        app.host_save = Some(bridge.save_fn(live_on.clone(), asked.clone()));
                         app.host_share = Some(bridge.share_fn());
-                        app.host_dirty = Some(bridge.dirty_fn());
+                        app.host_dirty = Some(bridge.dirty_fn(live_on.clone()));
                         // The signature-request messages, on a listener of their own (`sign_host`);
                         // `sign` is read from the raw `pdfcraft:host`, so it listens before `ready`.
                         if let Some(sign) = sign_host::SignHost::connect() {
@@ -75,6 +83,9 @@ fn main() {
                             app.host_sign_post = Some(sign.post_fn());
                         }
                         bridge.post_ready();
+                        // Live editing (`live_web`): the page's `live` messages, after `ready`.
+                        let live = live_web::WebLive::connect(bridge.host(), cc.egui_ctx.clone(), app.host_sign.clone(), live_on, asked);
+                        app.live_link = Some(Box::new(live));
                     } else if query_param("host").as_deref() == Some("parent") {
                         eframe::web_sys::console::warn_1(
                             &"PdfCraft: ?host=parent needs a framing page on the same origin; saves download instead".into(),
@@ -99,11 +110,12 @@ fn main() {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn warn_before_unload(unsaved: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+fn warn_before_unload(unsaved: std::sync::Arc<std::sync::atomic::AtomicBool>, live_on: std::rc::Rc<std::cell::Cell<bool>>) {
     use eframe::wasm_bindgen::{JsCast, closure::Closure};
     let Some(window) = web_sys::window() else { return };
     let handler = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
-        if unsaved.load(std::sync::atomic::Ordering::Relaxed) {
+        // While live the document service saves the file: nothing is lost by leaving.
+        if unsaved.load(std::sync::atomic::Ordering::Relaxed) && !live_on.get() {
             event.prevent_default();
         }
     });
@@ -195,6 +207,11 @@ mod host {
             Some(Self { host: Rc::new(Host::connect(APP, canvas)?) })
         }
 
+        /// The transport, for the live messages (`live_web`).
+        pub fn host(&self) -> Rc<Host> {
+            Rc::clone(&self.host)
+        }
+
         pub fn post_ready(&self) {
             // `shareButton`: PdfCraft has its own Share button, so the host shows none.
             let _ = self.host.post_ready_with(env!("CARGO_PKG_VERSION"), false, true);
@@ -240,9 +257,16 @@ mod host {
             });
         }
 
-        pub fn save_fn(&self) -> pdfcraft_ui_egui::HostSaveFn {
+        /// Saves to the host; never the PDF itself from a window the page made a room's
+        /// (`live_on`: joined; `asked`: a `live` message came), which the document service saves.
+        pub fn save_fn(&self, live_on: Rc<std::cell::Cell<bool>>, asked: Rc<std::cell::Cell<bool>>) -> pdfcraft_ui_egui::HostSaveFn {
             let host = self.host.clone();
-            Box::new(move |name: &str, bytes: &[u8], save_as: bool, id: Option<&str>| host.post_save(name, bytes, id, save_as))
+            Box::new(move |name: &str, bytes: &[u8], save_as: bool, id: Option<&str>| {
+                if let Some(why) = crate::live_ticket::save_refusal(live_on.get(), asked.get(), name) {
+                    return Err(pdfcraft_ui_egui::i18n::t(why).to_owned());
+                }
+                host.post_save(name, bytes, id, save_as)
+            })
         }
 
         /// Share asks the host to share the file it opened (`pdfcraft:share`).
@@ -251,11 +275,13 @@ mod host {
             Box::new(move || host.post_share())
         }
 
-        pub fn dirty_fn(&self) -> pdfcraft_ui_egui::HostDirtyFn {
+        pub fn dirty_fn(&self, live_on: Rc<std::cell::Cell<bool>>) -> pdfcraft_ui_egui::HostDirtyFn {
             let host = self.host.clone();
             // A host starts out clean: the first report is a change only when it is dirty.
             let mut last = false;
             Box::new(move |dirty: bool| {
+                // While live the document service saves the file.
+                let dirty = crate::live_ticket::page_dirty(live_on.get(), dirty, false);
                 if dirty != last {
                     last = dirty;
                     host.post_dirty(dirty);

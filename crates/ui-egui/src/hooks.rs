@@ -141,6 +141,8 @@ pub enum SignHostEvent {
 struct HostSignState {
     offered: bool,
     events: Vec<SignHostEvent>,
+    /// Sign or request mode was asked for on this page.
+    sign_mode: bool,
 }
 
 /// What the host page tells the app about signature requests, shared between the web shell's
@@ -163,9 +165,19 @@ impl HostSign {
         self.with(|s| s.offered)
     }
 
-    /// A message from the host, for the app's next frame.
+    /// A message from the host, for the app's next frame. Sign or request mode is remembered:
+    /// that page never goes live ([`HostSign::sign_mode`]).
     pub fn push(&self, event: SignHostEvent) {
-        self.with(|s| s.events.push(event));
+        self.with(|s| {
+            s.sign_mode |= matches!(event, SignHostEvent::SignMode { .. } | SignHostEvent::RequestMode { .. });
+            s.events.push(event);
+        });
+    }
+
+    /// Whether the host put this page in sign or request mode: sign mode takes precedence over
+    /// live editing, so the page never starts live (PL1 §3).
+    pub fn sign_mode(&self) -> bool {
+        self.with(|s| s.sign_mode)
     }
 
     /// The messages that arrived since the last call.

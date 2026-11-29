@@ -642,6 +642,10 @@ pub struct DocView {
     /// Screen rects of the pages drawn last frame (hit-testing, tests, automation).
     screen_rects: Vec<(usize, Rect)>,
     screen_xforms: Vec<(usize, PageXform)>,
+    /// The pointer over the pages last frame, for where this editor is while live.
+    live_hover: Option<Pos2>,
+    /// The other editors to draw while live (`live_view`).
+    pub(crate) live: crate::live_view::ViewMarks,
     /// Pixels per point last frame, for telling a rounding sliver of a page from a visible one.
     screen_ppp: f32,
     /// The scroll viewport on screen last frame.
@@ -1133,6 +1137,8 @@ impl DocView {
             page_sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),
             screen_rects: Vec::new(),
             screen_xforms: Vec::new(),
+            live_hover: None,
+            live: Default::default(),
             screen_ppp: 1.0,
             viewport_screen: Rect::NOTHING,
             zoom_anchor: None,
@@ -1348,6 +1354,15 @@ impl DocView {
     }
 
     /// Select pages in the organize grid (tests, automation). Empty clears the selection.
+    /// The page under the pointer last frame and the point on it in PDF user space.
+    pub(crate) fn live_pointer(&self, info: Option<&DocInfo>) -> Option<(usize, [f64; 2])> {
+        let (info, p) = (info?, self.live_hover?);
+        let (page, xf) = self.screen_xforms.iter().find(|(_, xf)| xf.rect.contains(p))?;
+        let (vx, vy) = xf.screen_to_view(p);
+        let u = info.pages.get(*page)?.view_to_user(vx, vy);
+        Some((*page, [f64::from(u[0]), f64::from(u[1])]))
+    }
+
     pub(crate) fn page_count(&self) -> usize {
         self.page_count
     }
@@ -2034,6 +2049,9 @@ fn draw_pages(
     } = page_out;
     let mut page_action: Option<PageMenuAction> = None;
     let painter = ui.painter();
+    // The other editors, painted over the pages; never input (`live_view::paint_peers`).
+    view.live_hover = pointer;
+    crate::live_view::paint_peers(painter, &view.live, &view.screen_xforms, info);
     if calc_order {
         view.calc_order.set_hover_page(calc_hover);
         let selected = view.prepare.selected.as_ref().map(|(name, _)| name.as_str());

@@ -426,6 +426,14 @@ impl<H: Hub> PdfLive<H> {
         self.content.blobs = Some(client);
     }
 
+    /// A renewed ticket for the blob client (the page renews it every 480 s), so blob puts and
+    /// gets keep working past the first ticket's expiry.
+    pub fn set_blob_ticket(&mut self, ticket: &str) {
+        if let Some(blobs) = self.content.blobs.as_mut() {
+            blobs.set_ticket(ticket);
+        }
+    }
+
     /// Whether another editor holds page `id`: "Bob is editing page 3", to grey out the page's
     /// content commands with.
     #[must_use]

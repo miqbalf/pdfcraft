@@ -56,6 +56,7 @@ pub use combine_grid::ThumbState as CombineThumb;
 pub use combine_ui::{Columns as CombineColumns, CombineView, Lock as CombineLock, SortKey};
 mod commands;
 pub mod control;
+pub mod live_view;
 mod menus;
 mod properties_session;
 /// Header & footer / watermark / background dialog types (tests and automation).
@@ -694,6 +695,10 @@ pub struct PdfCraftApp {
     /// A dynamic form's preSign step, run when signing a field began: the document and its undo
     /// depth after the step. Taken back if signing ends without a signature.
     pub(crate) presign: Option<(DocId, usize)>,
+    /// The web page's live session (lane PE, [`live_view::LiveLink`]), set by the web app.
+    pub live_link: Option<Box<dyn live_view::LiveLink>>,
+    /// The live session's notices, kept until used or dismissed.
+    pub(crate) live_notices: Vec<live_view::LiveNotice>,
     /// Digital ID files the user has created or added.
     pub digital_ids: Vec<DigitalIdEntry>,
     /// Signatures panel: expanded entries (field names).
