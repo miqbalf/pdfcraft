@@ -230,6 +230,12 @@ fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> (Root, Vec<String>
             if doc.resolve(entry).as_dict().and_then(|d| d.name(b"Subtype")) == Some(&b"Popup"[..]) {
                 continue;
             }
+            // Text past what live editing carries would be dropped from the props without a word:
+            // the annotation is not shared at all instead (a local edit that makes one is refused).
+            if too_long_text(doc, entry) {
+                unread.push(id.to_string());
+                continue;
+            }
             let props = match annot::props_of(doc, entry) {
                 Ok(p) => p,
                 Err(e) => {
@@ -266,6 +272,15 @@ fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> (Root, Vec<String>
         }
     }
     (out, unread)
+}
+
+/// Whether one of the annotation's text keys holds more than [`annot::MAX_TEXT_BYTES`].
+fn too_long_text(doc: &Document, entry: &Object) -> bool {
+    let obj = doc.resolve(entry);
+    let Some(d) = obj.as_dict() else { return false };
+    [&b"Contents"[..], b"T", b"Subj", b"RC"]
+        .into_iter()
+        .any(|k| d.get(k).is_some_and(|v| doc.resolve(v).as_string().is_some_and(|s| s.bytes.len() > annot::MAX_TEXT_BYTES)))
 }
 
 /// An annotation's props as entry keys (with `del: false`; the caller adds `page`).

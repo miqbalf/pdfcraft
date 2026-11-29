@@ -109,6 +109,8 @@ pub const SIDEWAYS: &[(&str, &str)] = &[
     ("ui-egui", "ui-common"),
     ("ui-egui", "platform"),
     ("automation", "platform"),
+    // The hostile-input sweep lands peer entries through pdfcraft-live (dev only).
+    ("automation", "live"),
 ];
 
 /// External crates that constitute a UI toolkit / windowing dependency (prefix match with `*`).

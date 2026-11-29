@@ -221,6 +221,15 @@ fn random_op(p: &mut Peer, rng: &mut Lcg, step: usize) {
     }
 }
 
+/// The comments (not widgets or popups) in page `page`'s /Annots, as the file holds them.
+fn raw_notes(p: &Peer, page: usize) -> usize {
+    let cos = p.session.live_cos(p.doc).expect("open");
+    let r = pdfcraft_model::pages(cos)[page].obj;
+    let annots = cos.get(r).as_dict().and_then(|d| d.get(b"Annots").cloned());
+    let list = annots.map(|a| cos.resolve(&a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    list.iter().filter(|a| cos.resolve(a).as_dict().and_then(|d| d.name(b"Subtype")).is_some_and(|s| s != b"Widget" && s != b"Popup")).count()
+}
+
 /// The annotation index (in the page's /Annots) of the first comment that is not a widget.
 fn first_note(p: &Peer, page: usize) -> usize {
     let cos = p.session.live_cos(p.doc).expect("open");
@@ -506,4 +515,23 @@ fn two_undos_before_the_next_pump_take_two_steps() {
     assert!(peers[0].redo());
     settle(&mut peers, &relay);
     assert_eq!(title(&peers[1]), Some(serde_json::json!("One")), "redo takes one step back");
+}
+
+#[test]
+fn a_comment_with_more_text_than_live_carries_is_refused_not_cut() {
+    let (relay, mut peers) = room(2, 1);
+    let long = "x".repeat(pdfcraft_annot::live::MAX_TEXT_BYTES + 16);
+    assert!(peers[0].apply(note(0, 30.0, &long)));
+    settle(&mut peers, &relay);
+    assert!(peers[0].told(EDIT_TOO_LARGE_TEXT));
+    assert_eq!(raw_notes(&peers[0], 0), 0, "the engine was put back");
+    assert_eq!(raw_notes(&peers[1], 0), 0, "no cut-down copy reached the other editor");
+    assert!(
+        peers[1]
+            .live
+            .shared()
+            .annots
+            .values()
+            .all(|a| a.get("contents").and_then(|c| c.as_str()).is_none_or(|c| c.len() <= pdfcraft_annot::live::MAX_TEXT_BYTES))
+    );
 }
