@@ -38,6 +38,7 @@ use pdfcraft_ui_egui::PdfCraftApp;
 mod apple_events;
 mod compositor_gpu;
 mod decorations;
+mod live_session;
 mod logging;
 #[cfg(target_os = "windows")]
 mod motion;
@@ -73,6 +74,7 @@ Options:
   --create-images [images…]   put the images in one PDF and ask for the page DPI
   --combine files…            add the files to the Combine files tab, of a running PdfCraft if there is one
   --control <file>            enable the UI control channel (pdfcraft-cli ui --control <file> …)
+  --live-session <file> file  join the live session the udinCraft Launcher handed over; file is its working copy
   --page N, --zoom 150, --layout continuous, --theme dark, …
                               view settings applied once the files are open
   -h, --help                  print this and exit
@@ -245,7 +247,7 @@ fn main() -> eframe::Result {
     }
     startup.files = rejoin_split_paths(startup.files, |p| std::path::Path::new(p).is_file());
     let may_hand_off = startup.may_hand_off();
-    let startup::Arguments { files, options, control_file, create_images, combine, two_paged, .. } = startup;
+    let startup::Arguments { files, options, control_file, live_session, create_images, combine, two_paged, .. } = startup;
     let integrated = cfg!(target_os = "macos");
     // GNOME on Wayland leaves the window frame to the app (src/decorations.rs).
     let window_controls = if cfg!(any(target_os = "macos", target_os = "windows")) { None } else { decorations::app_drawn() };
@@ -275,7 +277,7 @@ fn main() -> eframe::Result {
         single_instance::Claim::Alone => None,
     };
     let choice = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
-    let launch = Launch { files, options, control_file, create_images, combine, integrated, window_controls, two_paged };
+    let launch = Launch { files, options, control_file, live_session, create_images, combine, integrated, window_controls, two_paged };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
     #[cfg(target_os = "macos")]
@@ -389,6 +391,8 @@ struct Launch {
     files: Vec<String>,
     options: Vec<(String, String)>,
     control_file: Option<String>,
+    /// `--live-session`: the launcher's session file.
+    live_session: Option<String>,
     create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     combine: bool,
@@ -458,7 +462,7 @@ fn app_creator<'a>(
     instance: Option<&'a single_instance::Server>,
     #[cfg(target_os = "macos")] apple_events: &'a apple_events::AppleEvents,
 ) -> eframe::AppCreator<'a> {
-    let Launch { files, options, control_file, create_images, combine, integrated, window_controls, two_paged } = launch;
+    let Launch { mut files, options, control_file, live_session, create_images, combine, integrated, window_controls, two_paged } = launch;
     Box::new(move |cc| {
         started.set(true);
         let mut app = PdfCraftApp::new();
@@ -542,6 +546,11 @@ fn app_creator<'a>(
             app.reopen_last_files(&[]);
             app.combine_paths(&files);
         } else {
+            // The launcher's working copy opens live (or, when it can't, for one person after
+            // the fallback signal), before the first frame shows it.
+            if let Some(session) = &live_session {
+                live_session::open(&mut app, session, &mut files);
+            }
             // With the preference on, last session's files come back first; files named on
             // the command line open after them, in front (#442).
             app.reopen_last_files(&files);

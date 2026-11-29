@@ -57,6 +57,7 @@ pub use combine_ui::{Columns as CombineColumns, CombineView, Lock as CombineLock
 mod commands;
 pub mod control;
 pub mod live_view;
+pub mod live_desk;
 mod menus;
 mod properties_session;
 /// Header & footer / watermark / background dialog types (tests and automation).
@@ -699,6 +700,8 @@ pub struct PdfCraftApp {
     pub live_link: Option<Box<dyn live_view::LiveLink>>,
     /// The live session's notices, kept until used or dismissed.
     pub(crate) live_notices: Vec<live_view::LiveNotice>,
+    /// The desktop window's live session (`--live-session`), set by the desktop app.
+    pub live_desk: Option<Box<dyn live_desk::LiveDesk>>,
     /// Digital ID files the user has created or added.
     pub digital_ids: Vec<DigitalIdEntry>,
     /// Signatures panel: expanded entries (field names).

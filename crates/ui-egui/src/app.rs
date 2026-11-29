@@ -251,6 +251,7 @@ impl PdfCraftApp {
             presign: None,
             live_link: None,
             live_notices: Vec::new(),
+            live_desk: None,
             digital_ids: Vec::new(),
             sig_expanded: Vec::new(),
             a11y_options: a11y_ui::A11yOptions::default(),
@@ -623,6 +624,8 @@ impl PdfCraftApp {
         self.ctx = Some(ctx.clone());
         // Also while the window is covered and only `logic` runs: remote changes keep landing.
         self.live_link_frame();
+        // On the window's own clock, also while it is covered and only `logic` runs.
+        self.live_desk_frame();
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_script_dialog(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -946,6 +949,7 @@ impl PdfCraftApp {
             self.all_tools_full = false;
         }
         self.live_bar(ui);
+        self.live_status_bar(ui);
         if !hidden.window_ui {
             side_panels::show(self, ui);
         }

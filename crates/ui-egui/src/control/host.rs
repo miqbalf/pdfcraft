@@ -55,6 +55,14 @@ impl Host for crate::PdfCraftApp {
         self.request_quit(ctx)
     }
 
+    fn live_held(&self) -> Option<String> {
+        self.live_desk.as_ref().and_then(|d| d.edits_held())
+    }
+
+    fn live_state(&self) -> Option<Value> {
+        self.live_desk.as_ref().map(|d| d.state())
+    }
+
     fn state(&self) -> Value {
         let active = self.active.and_then(|i| self.views.get(i));
         let docs: Vec<Value> = self

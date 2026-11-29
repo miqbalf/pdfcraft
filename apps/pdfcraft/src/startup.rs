@@ -6,6 +6,8 @@ pub(super) struct Arguments {
     pub files: Vec<String>,
     pub options: Vec<(String, String)>,
     pub control_file: Option<String>,
+    /// `--live-session <file>`: the launcher's live session; the first file is its working copy.
+    pub live_session: Option<String>,
     pub create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     pub combine: bool,
@@ -17,7 +19,13 @@ pub(super) struct Arguments {
 
 impl Arguments {
     pub fn may_hand_off(&self) -> bool {
-        !self.new_window && !self.files.is_empty() && self.options.is_empty() && self.control_file.is_none() && !self.create_images && !self.two_paged
+        !self.new_window
+            && !self.files.is_empty()
+            && self.options.is_empty()
+            && self.control_file.is_none()
+            && self.live_session.is_none()
+            && !self.create_images
+            && !self.two_paged
     }
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
@@ -34,6 +42,7 @@ impl Arguments {
                     break;
                 }
                 "--control" => parsed.control_file = args.next(),
+                "--live-session" => parsed.live_session = args.next(),
                 "--create-images" => parsed.create_images = true,
                 // File Explorer's "Combine files in PdfCraft" (#585): the files go to the Combine
                 // files tab, of the running PdfCraft when there is one.
@@ -95,9 +104,19 @@ mod tests {
             &["--layout", "two-page", "first.pdf"],
             &["--control", "control.json", "first.pdf"],
             &["--create-images", "first.png"],
+            &["--live-session", "/tmp/live/s.json", "first.pdf"],
         ] {
             assert!(!parse(args).may_hand_off());
         }
+    }
+
+    /// The session file is the option's value, never a document; the working copy stays a file.
+    #[test]
+    fn live_session_takes_its_file_and_keeps_the_working_copy() {
+        let parsed = parse(&["--live-session", "/tmp/live/s.json", "/tmp/Doc.pdf"]);
+        assert_eq!(parsed.live_session.as_deref(), Some("/tmp/live/s.json"));
+        assert_eq!(parsed.files, ["/tmp/Doc.pdf"]);
+        assert!(parsed.options.is_empty());
     }
 
     #[test]

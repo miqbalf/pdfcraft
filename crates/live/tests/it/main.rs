@@ -537,3 +537,39 @@ fn a_comment_with_more_text_than_live_carries_is_refused_not_cut() {
 }
 
 mod content;
+
+mod desktop;
+
+/// Records what the crate logs, so a test can check that no ticket reaches the log.
+mod capture {
+    use std::sync::{Mutex, Once};
+
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            LINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{}: {}", record.target(), record.args()));
+        }
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: Capture = Capture;
+
+    pub fn install() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            if log::set_logger(&CAPTURE).is_ok() {
+                log::set_max_level(log::LevelFilter::Trace);
+            }
+        });
+    }
+
+    pub fn text() -> String {
+        LINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n")
+    }
+}

@@ -11,9 +11,9 @@ workspace = true
 [features]
 # An in-memory relay so tests can join a real session with no server (dev use only).
 test-util = ["craft-live/test-util"]
-# The native socket hub, for the desktop app's live sessions (lane PF).
-native-hub = ["craft-collab/native-hub"]
-# K3's blob routes over native HTTP for the desktop app (`blob::HttpBlobs`, lane PF).
+# The native socket hub and blob client, for the desktop app's live sessions (lane PF).
+native-hub = ["craft-collab/native-hub", "dep:tokio", "blob-http"]
+# K3's blob routes over native HTTP for the desktop app (`blob::HttpBlobs`).
 blob-http = ["dep:ureq"]
 
 [dependencies]
@@ -30,6 +30,12 @@ craft-live = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# The desktop session file: the base file's checksum and the ticket's claims (both already in
+# Cargo.lock, MIT OR Apache-2.0).
+sha2 = "0.11"
+base64 = "0.23"
+# The desktop hub's background connect (feature `native-hub`; already in Cargo.lock).
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"], optional = true }
@@ -43,5 +49,8 @@ web-sys = { version = "0.3", features = ["Headers", "Request", "RequestCredentia
 
 [dev-dependencies]
 craft-live = { workspace = true, features = ["test-util"] }
+# The relay tests (feature `native-hub`) sign tickets as the server does.
+hmac = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # Content edits are checked by rendering every page on every peer.
 pdfcraft-render = { workspace = true }

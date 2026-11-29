@@ -16,12 +16,14 @@
 //! - [`content`], [`blob`]: page content edits under page locks, packages inline or as blobs,
 //!   content undo (lane PO).
 //! - [`PdfLive`]: the session a host (web, desktop) drives.
+//! - [`desktop`]: the desktop window's `--live-session` (session file, watch, fallback, hub).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 mod app;
 pub mod blob;
 pub mod content;
+pub mod desktop;
 pub mod doc;
 pub mod gate;
 pub mod kind;

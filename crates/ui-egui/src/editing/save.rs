@@ -68,6 +68,12 @@ impl PdfCraftApp {
             return false;
         }
         let Some(id) = self.views.get(index).map(|v| v.id) else { return false };
+        // A live document is saved by the room: Save says so and writes nothing (Save As stays
+        // a local copy).
+        if target != SaveTarget::Copy && self.live_save(id) {
+            after(self);
+            return true;
+        }
         // A signature just placed with Fill & Sign is a removable comment unless it is flattened:
         // ask once whether to lock it into the page (#2149). Only while a Fill & Sign mark is still
         // there (undo may have taken it away), and never on a digitally signed document: locking

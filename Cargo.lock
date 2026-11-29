@@ -5134,6 +5134,7 @@ dependencies = [
  "fmv-macos-events",
  "log",
  "pdfcraft-engine",
+ "pdfcraft-live",
  "pdfcraft-platform",
  "pdfcraft-ui-egui",
  "pollster 1.0.1",
@@ -5433,8 +5434,10 @@ dependencies = [
 name = "pdfcraft-live"
 version = "0.21.1"
 dependencies = [
+ "base64 0.23.1",
  "craft-collab",
  "craft-live",
+ "hmac",
  "js-sys",
  "log",
  "pdfcraft-annot",
@@ -5446,6 +5449,8 @@ dependencies = [
  "pdfcraft-render",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
+ "tokio",
  "ureq",
  "wasm-bindgen",
  "wasm-bindgen-futures",

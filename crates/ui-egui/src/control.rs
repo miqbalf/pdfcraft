@@ -246,6 +246,16 @@ pub(crate) trait Host {
     /// Request application exit; returns whether it closed without asking for confirmation.
     fn quit(&mut self, ctx: &egui::Context) -> bool;
 
+    /// Why edits are refused now: a desktop live session still connecting (lane PF).
+    fn live_held(&self) -> Option<String> {
+        None
+    }
+
+    /// The desktop live session's state, for `ui.inspect` and `ui.state`.
+    fn live_state(&self) -> Option<Value> {
+        None
+    }
+
     /// A generation that changes when the input target (document, dialog, focus) does.
     ///
     /// Synthetic input admitted for one generation must not be replayed into another.

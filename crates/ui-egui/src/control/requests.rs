@@ -6,9 +6,19 @@ impl Control {
     /// actionable errors.
     pub(super) fn handle(&mut self, ctx: &egui::Context, host: &mut impl Host, method: &str, p: &Value, since: web_time::Instant) -> Handled {
         let str_param = |k: &str| p.get(k).and_then(Value::as_str).ok_or_else(|| format!("{method}: missing string parameter {k}"));
+        // While a desktop live session connects, edits would be dropped at the join: refuse them
+        // out loud (the DJ-G lesson). Moving around and reading still work.
+        if let Some(why) = host.live_held()
+            && edits(method, p)
+        {
+            return Handled::Now(Err(why));
+        }
         let r: Result<Handled, String> = (|| match method {
             "ui.state" => {
                 let mut state = host.state();
+                if let Some(live) = host.live_state() {
+                    state["live"] = live;
+                }
                 // Viewport info is fresh in `logic`; the last UI pass's rectangle can be stale.
                 let geometry = Geometry::current(ctx, host.capture_epoch());
                 let size = geometry.size;
@@ -28,7 +38,13 @@ impl Control {
                 Ok(Handled::Now(host.set(str_param("key")?, &value)))
             }
             "ui.open" => Ok(Handled::Now(host.open(str_param("path")?))),
-            "ui.inspect" => Ok(Handled::Now(Ok(self.inspect(p)))),
+            "ui.inspect" => {
+                let mut found = self.inspect(p);
+                if let Some(live) = host.live_state() {
+                    found["live"] = live;
+                }
+                Ok(Handled::Now(Ok(found)))
+            }
             "ui.click" => self.click(p, since),
             "ui.focus" => self.focus(p, since),
             "ui.resize" => {
@@ -365,5 +381,61 @@ fn rect_param(v: &Value) -> Result<egui::Rect, String> {
     match a.as_slice() {
         [x0, y0, x1, y1] if x1 > x0 && y1 > y0 => Ok(egui::Rect::from_min_max(egui::pos2(*x0, *y0), egui::pos2(*x1, *y1))),
         _ => Err("region must be [x0, y0, x1, y1] in points".into()),
+    }
+}
+
+/// Whether control request `method` with `p` would change a document: typing, drawing, keys that
+/// do more than move, and commands that change the document.
+fn edits(method: &str, p: &Value) -> bool {
+    match method {
+        "ui.type" | "ui.drag" => true,
+        "ui.key" => p.get("key").and_then(Value::as_str).and_then(egui::Key::from_name).is_none_or(|k| !crate::live_desk::moves_only(k)),
+        "ui.command" => p
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(pdfcraft_engine::commands::command)
+            .is_some_and(|spec| crate::live_desk::changes_document(spec.needs)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn refused(h: &Handled, why: &str) -> bool {
+        matches!(h, Handled::Now(Err(e)) if e == why)
+    }
+
+    /// While a desktop live session connects, the control channel refuses what would edit, out
+    /// loud, and still moves around and reads; `ui.inspect` and `ui.state` carry the live state.
+    /// Once joined the same calls go through.
+    #[test]
+    fn while_a_live_session_connects_the_control_channel_refuses_edits_out_loud() {
+        let ctx = egui::Context::default();
+        let (mut control, _client) = super::super::attach(&ctx);
+        let mut app = crate::PdfCraftApp::new();
+        app.open_bytes("live.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let doc = app.views[0].id;
+        let held = "live session connecting; edits not accepted yet";
+        app.live_desk = Some(Box::new(crate::live_desk::FakeDesk { doc, held: Some(held.into()), refuse: None, deleted: std::rc::Rc::default() }));
+        let now = web_time::Instant::now();
+        for (method, p) in [
+            ("ui.type", json!({"text": "x"})),
+            ("ui.drag", json!({"from": [1, 1], "to": [9, 9]})),
+            ("ui.key", json!({"key": "Delete"})),
+            ("ui.command", json!({"id": "edit.undo"})),
+        ] {
+            assert!(refused(&control.handle(&ctx, &mut app, method, &p, now), held), "{method} was not refused");
+        }
+        for (method, p) in [("ui.key", json!({"key": "ArrowDown"})), ("ui.command", json!({"id": "view.next_tab"}))] {
+            assert!(!refused(&control.handle(&ctx, &mut app, method, &p, now), held), "{method} was refused");
+        }
+        let Handled::Now(Ok(found)) = control.handle(&ctx, &mut app, "ui.inspect", &json!({}), now) else { panic!("ui.inspect failed") };
+        assert_eq!(found["live"]["status"], "connecting");
+        let Handled::Now(Ok(state)) = control.handle(&ctx, &mut app, "ui.state", &json!({}), now) else { panic!("ui.state failed") };
+        assert_eq!(state["live"]["status"], "connecting");
+        app.live_desk = Some(Box::new(crate::live_desk::FakeDesk { doc, held: None, refuse: None, deleted: std::rc::Rc::default() }));
+        assert!(!refused(&control.handle(&ctx, &mut app, "ui.type", &json!({"text": "x"}), now), held));
     }
 }

@@ -185,6 +185,14 @@ impl PdfCraftApp {
         if let Some(done) = self.live_route(id, &edit) {
             return done;
         }
+        match self.live_desk_route(id, &edit) {
+            crate::live_desk::LiveRoute::Run => {}
+            crate::live_desk::LiveRoute::Taken => return true,
+            crate::live_desk::LiveRoute::Refused(why) => {
+                self.notify(crate::i18n::t(&why).to_owned());
+                return false;
+            }
+        }
         // Taken whatever happens to this edit, so it never carries over to another.
         let across_pages = std::mem::take(&mut self.views[i].marks_across_pages).filter(|_| annotated_pages(&edit).is_some());
         let label = edit.label();
