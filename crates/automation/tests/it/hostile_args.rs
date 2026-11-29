@@ -693,3 +693,106 @@ fn no_tool_panics_when_the_viewer_sees_fewer_pages_than_the_file_has() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }
+
+/// Live annotation props (`pdfcraft_annot::live`) arrive from other peers: every zoo value, whole
+/// or as each field, must be refused or written without a panic, and the props of every
+/// annotation in a hostile file must read without one.
+#[test]
+fn live_annotation_props_survive_hostile_input() {
+    use pdfcraft_annot::live::{self, AnnotProps, NoImages};
+
+    let page = pdfcraft_cos::ObjRef::new(3, 0);
+    let bytes = Arc::new(one_page_pdf());
+    let fields = [
+        "sub",
+        "rect",
+        "contents",
+        "author",
+        "color",
+        "fill",
+        "opacity",
+        "flags",
+        "quads",
+        "ink",
+        "vertices",
+        "line",
+        "endings",
+        "icon",
+        "popup",
+        "irt",
+        "rt",
+        "fill_sign",
+        "appearance_state",
+        "link",
+        "image",
+        "look",
+        "ro",
+        "keep",
+    ];
+    let mut failures = Vec::new();
+    let mut check = |v: Value| {
+        let json = v.to_string();
+        let out = catch_unwind(AssertUnwindSafe(|| {
+            let mut doc = pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+            if let Ok(p) = AnnotProps::from_json(&json) {
+                let _ = live::upsert(&mut doc, page, None, &p, &NoImages);
+            }
+        }));
+        if out.is_err() {
+            failures.push(format!("panic on {}", json.chars().take(200).collect::<String>()));
+        }
+    };
+    for bad in zoo() {
+        check(bad.clone());
+        for field in fields {
+            check(json!({ "sub": "Square", "rect": [10, 10, 50, 50], field: bad.clone() }));
+        }
+    }
+    let huge_ink = json!({ "sub": "Ink", "rect": [0, 0, 9, 9], "ink": [vec![1.0; 2_000_000]] });
+    let deep = format!("{{\"keep\":{{\"a\":{}0{}}}}}", "{\"arr\":[".repeat(4000), "]}".repeat(4000));
+    for json in [huge_ink.to_string(), deep] {
+        let out = catch_unwind(AssertUnwindSafe(|| AnnotProps::from_json(&json).is_err()));
+        if !matches!(out, Ok(true)) {
+            failures.push("hostile props not refused".into());
+        }
+    }
+    // A file whose annotations loop, nest deeply and point at themselves.
+    let deep_dict = format!("{}1{}", "<< /K ".repeat(200), " >>".repeat(200));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R 6 0 R 4 0 R] >>".into(),
+        format!("<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /IRT 4 0 R /Popup 4 0 R /C 5 0 R /LE 5 0 R /Foo {deep_dict} /NM (craft-live:zz) >>"),
+        "5 0 R".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [1e400 0 1 1] /Dest [6 0 R /XYZ] /A << /S /GoTo /D 5 0 R >> >>".into(),
+    ];
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut at = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        at.push(file.len());
+        file.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = file.len();
+    file.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for a in at {
+        file.extend_from_slice(format!("{a:010} 00000 n \n").as_bytes());
+    }
+    file.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let mut doc = pdfcraft_cos::Document::open(Arc::new(file)).expect("the hostile file opens");
+        for (_, id) in live::list(&doc) {
+            let _ = live::find(&doc, &id);
+        }
+        for n in [4, 5, 6] {
+            if let Ok(p) = live::props(&doc, pdfcraft_cos::ObjRef::new(n, 0)) {
+                let _ = live::upsert(&mut doc, page, Some(pdfcraft_cos::ObjRef::new(n, 0)), &p, &NoImages);
+                let _ = live::upsert(&mut doc, page, None, &p, &NoImages);
+            }
+            let _ = live::remove(&mut doc, page, pdfcraft_cos::ObjRef::new(n, 0));
+        }
+    }));
+    if out.is_err() {
+        failures.push("panic on a hostile file".into());
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}
