@@ -249,6 +249,7 @@ impl PdfCraftApp {
             summary_sort: Default::default(),
             sign_draft: None,
             presign: None,
+            live_desk: None,
             digital_ids: Vec::new(),
             sig_expanded: Vec::new(),
             a11y_options: a11y_ui::A11yOptions::default(),
@@ -619,6 +620,8 @@ impl PdfCraftApp {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
         self.ctx = Some(ctx.clone());
+        // On the window's own clock, also while it is covered and only `logic` runs.
+        self.live_desk_frame();
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_script_dialog(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -941,6 +944,7 @@ impl PdfCraftApp {
         if self.all_tools_full && self.all_tools_tab != self.shown_tab() {
             self.all_tools_full = false;
         }
+        self.live_status_bar(ui);
         if !hidden.window_ui {
             side_panels::show(self, ui);
         }
