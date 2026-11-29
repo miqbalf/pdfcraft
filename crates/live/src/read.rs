@@ -39,7 +39,7 @@ pub fn read_roots(doc: &Document, roots: &[RootName]) -> Snapshot {
         s.pages = read_pages(doc);
     }
     if roots.contains(&RootName::Annots) {
-        s.annots = read_annots(doc, &pages);
+        (s.annots, s.unread) = read_annots(doc, &pages);
     }
     if roots.contains(&RootName::Fields) {
         s.fields = forms::values(doc).into_iter().filter_map(|(name, v)| Some((name, one(VALUE, serde_json::to_value(v).ok()?)))).collect();
@@ -218,17 +218,23 @@ pub(crate) fn widget_fields(doc: &Document) -> HashMap<ObjRef, String> {
     out
 }
 
-fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> Root {
+fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> (Root, Vec<String>) {
     let widgets = widget_fields(doc);
     let mut out = Root::new();
+    let mut unread = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (page, page_id) in pages {
         for (i, entry) in annots_of(doc, *page).iter().enumerate() {
             let Some(mut id) = annot::id_of(doc, *page, i) else { continue };
+            // A popup travels with its parent's props.
+            if doc.resolve(entry).as_dict().and_then(|d| d.name(b"Subtype")) == Some(&b"Popup"[..]) {
+                continue;
+            }
             let props = match annot::props_of(doc, entry) {
                 Ok(p) => p,
                 Err(e) => {
                     log::debug!("pdfcraft-live: annotation {id} did not read: {e}");
+                    unread.push(id.to_string());
                     continue;
                 }
             };
@@ -246,7 +252,10 @@ fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> Root {
                     continue;
                 }
             }
-            let Some(mut e) = annot_entry(&props) else { continue };
+            let Some(mut e) = annot_entry(&props) else {
+                unread.push(id.to_string());
+                continue;
+            };
             e.insert(PAGE.into(), Value::from(page_id.clone()));
             if props.sub == "Widget"
                 && let Some(field) = entry.as_ref().and_then(|r| widgets.get(&r))
@@ -256,7 +265,7 @@ fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> Root {
             out.insert(id.to_string(), e);
         }
     }
-    out
+    (out, unread)
 }
 
 /// An annotation's props as entry keys (with `del: false`; the caller adds `page`).

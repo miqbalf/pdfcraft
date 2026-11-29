@@ -47,6 +47,8 @@ pub struct Landing {
     pub echo: Vec<(String, [f64; 4])>,
     /// Entries skipped because they did not read or did not land, for the log.
     pub skipped: usize,
+    /// Steps that did not land as a whole (the page tree), with why, for the log.
+    pub failed: Vec<String>,
 }
 
 /// Land all of `snap` into `doc`.
@@ -66,8 +68,8 @@ pub fn land(doc: &mut Document, snap: &Snapshot, only: Option<&BTreeSet<(RootNam
         (!ids.is_empty()).then_some(ids)
     };
     let mut out = Landing::default();
-    if all {
-        land_pages(doc, snap)?;
+    if all && let Err(e) = land_pages(doc, snap) {
+        out.failed.push(e);
     }
     let live: HashMap<String, ObjRef> = page_refs(doc).into_iter().map(|(r, id)| (id, r)).filter(|(id, _)| !snap.is_deleted(RootName::Pages, id)).collect();
     let forms_ids = wants(RootName::Forms);
@@ -127,10 +129,27 @@ struct LivePages<'a> {
     snap: &'a Snapshot,
 }
 
+impl LivePages<'_> {
+    /// The content page `id` gets: a duplicate of a duplicate (or of a blank page) is followed to
+    /// the page whose content it copies, since page content does not change while live.
+    fn content(&self, id: &str) -> Option<Value> {
+        let mut c = self.snap.pages.get(id)?.get(CONTENT)?.clone();
+        for _ in 0..64 {
+            let Some(src) = c.get(CONTENT_DUP).and_then(Value::as_str) else { return Some(c) };
+            match self.snap.pages.get(src).and_then(|e| e.get(CONTENT)) {
+                Some(Value::String(s)) if s == CONTENT_BLANK => return Some(Value::from(CONTENT_BLANK)),
+                Some(next @ Value::Object(_)) => c = next.clone(),
+                // The source's base content: copy it.
+                _ => return Some(c),
+            }
+        }
+        None
+    }
+}
+
 impl PageSource for LivePages<'_> {
     fn create(&self, doc: &mut Document, state: &PageState) -> Result<ObjRef, OrganizeError> {
-        let content = self.snap.pages.get(state.id.as_str()).and_then(|e| e.get(CONTENT));
-        match content {
+        match self.content(state.id.as_str()) {
             Some(Value::String(s)) if s == CONTENT_BLANK => pdfcraft_organize::BlankPages.create(doc, state),
             Some(Value::Object(m)) if m.len() == 1 && m.get(CONTENT_DUP).and_then(Value::as_str).is_some() => {
                 let src = m.get(CONTENT_DUP).and_then(Value::as_str).and_then(PageId::parse);
@@ -165,7 +184,7 @@ fn land_pages(doc: &mut Document, snap: &Snapshot) -> Result<(), String> {
         // Every page deleted, or a page this file can't make: the tree stays as it is.
         Err(e) => {
             log::warn!("pdfcraft-live: the pages did not land: {e}");
-            Ok(())
+            Err(format!("the pages did not land: {e}"))
         }
     }
 }
@@ -439,8 +458,9 @@ fn land_values(doc: &mut Document, snap: &Snapshot, names: &[String], out: &mut 
     }
     let applied = forms::set_values(doc, &changes, ScriptPolicy::FormatOnly);
     for (name, why) in applied.refused {
-        // A value for a field that is deleted or not here yet is not a refusal to tell.
-        if matches!(why, pdfcraft_forms::FormError::NoSuchField(_)) {
+        // A value for a field that is deleted, not here yet, or out of the form while its pages are
+        // deleted is not a refusal to tell: it lands once the field is back.
+        if matches!(why, pdfcraft_forms::FormError::NoSuchField(_) | pdfcraft_forms::FormError::NoForm) {
             log::debug!("pdfcraft-live: no field {name:?} for its value");
             continue;
         }

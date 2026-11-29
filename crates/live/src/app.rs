@@ -82,6 +82,9 @@ impl Mapping {
         if l.skipped > 0 {
             log::info!("pdfcraft-live: {} entries did not land", l.skipped);
         }
+        for f in l.failed {
+            log::warn!("pdfcraft-live: {f}");
+        }
     }
 }
 
@@ -205,7 +208,7 @@ impl PdfApp<'_> {
             return Err(LocalError::Refused(why));
         }
         let snap = replica.snapshot();
-        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap };
+        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &self.map.mints };
         let p = plan(&mut ctx, l).map_err(LocalError::Refused)?;
         let mints = p.mints;
         let group = Group { writes: p.undo, label: Some(l.edit.label()) };

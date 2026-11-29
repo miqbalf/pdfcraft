@@ -903,7 +903,7 @@ fn live_peer_entries_and_presence_survive_hostile_input() {
     let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
     let good = snapshot(&open());
     let mut failures = Vec::new();
-    let mut try_land = |snap: &pdfcraft_live::Snapshot, what: &str| {
+    let try_land = |snap: &pdfcraft_live::Snapshot, what: &str, failures: &mut Vec<String>| {
         let r = catch_unwind(AssertUnwindSafe(|| {
             let mut d = open();
             let _ = land_all(&mut d, snap, &mut Refs::default());
@@ -921,7 +921,7 @@ fn live_peer_entries_and_presence_survive_hostile_input() {
                 for key in keys {
                     let mut snap = good.clone();
                     snap.root_mut(root).get_mut(id).expect("entry").insert(key.clone(), bad.clone());
-                    try_land(&snap, &format!("{root:?}/{id}/{key} = {short}"));
+                    try_land(&snap, &format!("{root:?}/{id}/{key} = {short}"), &mut failures);
                 }
             }
             let mut snap = good.clone();
@@ -932,7 +932,7 @@ fn live_peer_entries_and_presence_survive_hostile_input() {
                 entry.insert("v".into(), bad.clone());
             }
             snap.root_mut(root).insert("100000001".into(), entry);
-            try_land(&snap, &format!("new {root:?} entry {short}"));
+            try_land(&snap, &format!("new {root:?} entry {short}"), &mut failures);
         }
         let r = catch_unwind(AssertUnwindSafe(|| {
             let _ = Presence::from_payload(&bad);

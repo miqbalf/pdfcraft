@@ -72,6 +72,14 @@ impl Peer {
         self.session.apply(self.doc, edit).is_ok()
     }
 
+    fn undo(&mut self) -> bool {
+        self.session.undo(self.doc).is_ok()
+    }
+
+    fn redo(&mut self) -> bool {
+        self.session.redo(self.doc).is_ok()
+    }
+
     fn told(&self, text: &str) -> bool {
         self.notices.iter().any(|n| n.text == text)
     }
@@ -216,7 +224,7 @@ fn first_note(p: &Peer, page: usize) -> usize {
     let pages = pdfcraft_model::pages(cos);
     let r = pages[page].obj;
     let annots = cos.get(r).as_dict().and_then(|d| d.get(b"Annots").cloned());
-    let list = annots.map(|a| cos.resolve(&a)).and_then(|a| a.as_array().map(<[_]>::to_vec)).unwrap_or_default();
+    let list = annots.map(|a| cos.resolve(&a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
     list.iter()
         .position(|a| {
             let o = cos.resolve(a);
@@ -230,11 +238,16 @@ fn assert_converged(peers: &[Peer], what: &str) {
     for (i, p) in peers.iter().enumerate().skip(1) {
         assert_eq!(p.live.shared(), first, "{what}: replica {i} differs");
     }
-    let order = peers[0].engine().page_order();
-    for (i, p) in peers.iter().enumerate().skip(1) {
-        assert_eq!(p.engine().page_order(), order, "{what}: engine page order {i} differs");
+    for (i, p) in peers.iter().enumerate() {
+        let engine = p.engine().page_order();
+        if engine != first.page_order() {
+            // Why the engine did not follow: land the replica into a copy of it.
+            let mut cos = p.session.live_cos(p.doc).expect("open").clone();
+            let landed = pdfcraft_live::land_all(&mut cos, &first, &mut pdfcraft_live::Refs::default());
+            let after = snapshot(&cos).page_order();
+            panic!("{what}: engine {i} page order {engine:?} is not the replica's {:?}; a fresh land gives {landed:?} and {after:?}; notices {:?}", first.page_order(), p.notices);
+        }
     }
-    assert_eq!(order, first.page_order(), "{what}: engine and replica page order differ");
 }
 
 #[test]
@@ -319,7 +332,7 @@ fn undo_skips_a_key_another_editor_changed_since() {
     assert!(peers[1].apply(Edit::SetInfo { key: "Title".into(), value: "Theirs".into() }));
     settle(&mut peers, &relay);
     assert!(peers[0].live.can_undo());
-    assert!(peers[0].session.undo(peers[0].doc).is_ok());
+    assert!(peers[0].undo());
     settle(&mut peers, &relay);
     assert!(peers[0].told(UNDO_SKIPPED_TEXT));
     assert_converged(&peers, "after the skipped undo");
@@ -334,13 +347,13 @@ fn undo_of_my_page_delete_restores_the_page() {
     peers[0].live.delete_pages(vec![page.clone()]);
     settle(&mut peers, &relay);
     assert_eq!(peers[1].page_count(), 2);
-    assert!(peers[0].session.undo(peers[0].doc).is_ok(), "the live hook takes Undo");
+    assert!(peers[0].undo(), "the live hook takes Undo");
     settle(&mut peers, &relay);
     assert_converged(&peers, "after undo");
     for p in &peers {
         assert_eq!(p.engine().page_order()[0], page);
     }
-    assert!(peers[0].session.redo(peers[0].doc).is_ok());
+    assert!(peers[0].redo());
     settle(&mut peers, &relay);
     assert_eq!(peers[1].page_count(), 2, "redo deletes it again");
 }
@@ -359,18 +372,29 @@ fn live_ids_survive_save_and_reopen() {
     assert_eq!(reopened.page_order(), shared.page_order());
     let live_annots: BTreeSet<&String> = shared.annots.keys().filter(|k| pdfcraft_live::schema::is_live_id(k)).collect();
     assert!(!live_annots.is_empty());
+    let engine = peers[1].engine();
     for k in live_annots {
-        assert!(reopened.annots.contains_key(k), "annotation {k} kept its id");
+        assert!(
+            reopened.annots.contains_key(k),
+            "annotation {k} kept its id: reopened {:?}, engine {:?}, shared {:?}",
+            reopened.annots.keys().collect::<Vec<_>>(),
+            engine.annots.keys().collect::<Vec<_>>(),
+            shared.annots
+        );
     }
 }
 
 #[test]
 fn an_update_over_the_budget_is_refused_and_put_back() {
     let (relay, mut peers) = room(2, 1);
-    let big = "x".repeat(pdfcraft_live::UPDATE_BUDGET + 1024);
-    assert!(peers[0].apply(note(0, 30.0, &big)));
+    // One step that makes more than an update may carry: many notes with long text at once.
+    let text = "x".repeat(4096);
+    let n = pdfcraft_live::UPDATE_BUDGET / 4096 + 8;
+    let notes = (0..n).map(|i| note(0, 10.0 + (i % 150) as f64, &text)).collect();
+    assert!(peers[0].apply(Edit::Batch { label: "Notes".into(), edits: notes }));
     settle(&mut peers, &relay);
-    assert!(peers[0].told(EDIT_TOO_LARGE_TEXT));
+    let eng = peers[0].engine();
+    assert!(peers[0].told(EDIT_TOO_LARGE_TEXT), "engine annots {:?} unread {:?}, shared {:?}, notices {:?}", eng.annots.len(), eng.unread, peers[0].live.shared().annots.keys().collect::<Vec<_>>(), peers[0].notices.iter().map(|n| n.text.chars().take(200).collect::<String>()).collect::<Vec<_>>());
     assert_eq!(peers[0].annots_on(0), 0, "the engine was put back");
     assert_eq!(peers[1].annots_on(0), 0, "nothing reached the other editor");
 }
@@ -460,13 +484,12 @@ fn two_undos_before_the_next_pump_take_two_steps() {
     peers[0].pump();
     assert!(peers[0].apply(Edit::SetInfo { key: "Title".into(), value: "Two".into() }));
     settle(&mut peers, &relay);
-    let doc = peers[0].doc;
-    assert!(peers[0].session.undo(doc).is_ok(), "first undo");
-    assert!(peers[0].session.undo(doc).is_ok(), "second undo, before any pump");
+    assert!(peers[0].undo(), "first undo");
+    assert!(peers[0].undo(), "second undo, before any pump");
     settle(&mut peers, &relay);
     assert_converged(&peers, "after two undos");
     assert_eq!(title(&peers[1]), original, "both steps were undone");
-    assert!(peers[0].session.redo(doc).is_ok());
+    assert!(peers[0].redo());
     settle(&mut peers, &relay);
     assert_eq!(title(&peers[1]), Some(serde_json::json!("One")), "redo takes one step back");
 }

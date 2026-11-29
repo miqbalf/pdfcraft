@@ -166,6 +166,9 @@ pub struct Snapshot {
     pub forms: Root,
     pub outline: Root,
     pub info: Root,
+    /// Annotations of the file read could not take (too large, or not well formed), by id: left
+    /// out of the roots. Empty in a replica's snapshot.
+    pub unread: Vec<String>,
 }
 
 impl Snapshot {

@@ -106,7 +106,7 @@ fn byte_of(s: &str, n: usize) -> u32 {
 
 /// Splice `text` from what it holds to `to`: the common prefix and suffix stay, so concurrent
 /// typing elsewhere in it merges.
-fn splice<T: Text>(txn: &mut TransactionMut, text: &T, to: &str) {
+fn splice<T: Text + GetString>(txn: &mut TransactionMut, text: &T, to: &str) {
     let from = text.get_string(txn);
     if from == to {
         return;

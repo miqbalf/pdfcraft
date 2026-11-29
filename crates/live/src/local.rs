@@ -20,6 +20,7 @@ use pdfcraft_organize::live_order::between;
 use serde_json::{Value, json};
 
 use crate::doc::Write;
+use crate::app::EDIT_TOO_LARGE_TEXT;
 use crate::gate::CONTENT_IN_PO_TEXT;
 use crate::kind::Local;
 use crate::read::read_roots;
@@ -35,6 +36,8 @@ use crate::undo::KeyWrite;
 pub(crate) struct Mint {
     pub root: RootName,
     pub at: ObjRef,
+    /// The id the engine knows it by until the live id is written back.
+    pub from: String,
     pub id: String,
 }
 
@@ -53,6 +56,8 @@ pub(crate) struct Ctx<'a> {
     pub next: &'a mut u32,
     pub uid: &'a str,
     pub replica: &'a Snapshot,
+    /// Ids minted earlier in this batch, not yet in the engine.
+    pub minted: &'a [Mint],
 }
 
 impl Ctx<'_> {
@@ -273,19 +278,29 @@ pub(crate) fn plan(ctx: &mut Ctx<'_>, local: &Local) -> Result<Plan, String> {
     let roots = roots_for(local.scope);
     let b = read_roots(&local.before, &roots);
     let a = read_roots(&local.after, &roots);
+    // An annotation the edit made or changed that live editing can't carry (too large, or not
+    // well formed) would stay in this engine only: refused, and put back.
+    if a.unread.iter().any(|id| !b.unread.contains(id)) {
+        return Err(EDIT_TOO_LARGE_TEXT.to_owned());
+    }
     let mut plan = Plan::default();
-    // Ids for what is new in this engine.
+    // Ids for what is new in this engine, starting from those minted earlier in the same batch
+    // (not yet written back into the engine).
     let mut ids = Ids { map: HashMap::new() };
+    for m in ctx.minted {
+        ids.map.entry(m.root).or_default().insert(m.from.clone(), m.id.clone());
+    }
     let mut taken = HashSet::new();
     for root in [RootName::Pages, RootName::Annots, RootName::Forms, RootName::Outline] {
         for id in a.root(root).keys() {
-            if b.root(root).contains_key(id) || ctx.replica.root(root).contains_key(id) || is_live_id(id) {
+            let earlier = ids.map.get(&root).is_some_and(|m| m.contains_key(id));
+            if earlier || b.root(root).contains_key(id) || ctx.replica.root(root).contains_key(id) || is_live_id(id) {
                 continue;
             }
             let new = ctx.mint(&taken);
             taken.insert(new.clone());
             if let Some(at) = obj_of(root, id) {
-                plan.mints.push(Mint { root, at, id: new.clone() });
+                plan.mints.push(Mint { root, at, from: id.clone(), id: new.clone() });
             }
             ids.map.entry(root).or_default().insert(id.clone(), new);
         }
@@ -321,7 +336,8 @@ fn new_page_content(b: &Snapshot, a: &Snapshot, edit: &Edit, ids: &Ids) -> Resul
             src.dedup();
             for (id, s) in new.iter().zip(src) {
                 let Some(source) = before.get(s) else { return Err(CONTENT_IN_PO_TEXT.to_owned()) };
-                out.insert(ids.of(RootName::Pages, id), json!({ CONTENT_DUP: source }));
+                // The source by its shared id (it may be a page minted earlier in this batch).
+                out.insert(ids.of(RootName::Pages, id), json!({ CONTENT_DUP: ids.of(RootName::Pages, source) }));
             }
         }
         _ => return Err(CONTENT_IN_PO_TEXT.to_owned()),

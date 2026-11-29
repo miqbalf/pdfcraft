@@ -92,8 +92,8 @@ impl<H: Hub> PdfLive<H> {
         let signed = session.get(doc).ok_or(LiveFail::NotOpen)?.is_signed();
         let seed = snapshot(session.live_cos(doc).ok_or(LiveFail::NotOpen)?);
         let access = if signed { Access::Read } else { access };
-        let core = LiveEditing::start(hub, room, &seed, access).map_err(|e| LiveFail::Replica(e.to_string()))?;
-        let size = core.live().doc().state_bytes();
+        let core: LiveEditing<H, Pdf> = LiveEditing::start(hub, room, &seed, access).map_err(|e| LiveFail::Replica(e.to_string()))?;
+        let size = core.live().doc().ok_or_else(|| LiveFail::Replica("the shared document was not seeded".into()))?.state_bytes();
         if size > MAX_SEED_BYTES {
             return Err(LiveFail::TooLarge(size));
         }
@@ -109,9 +109,11 @@ impl<H: Hub> PdfLive<H> {
         );
         live.install_hook(session);
         // The engine is brought in line with the replica (ids as the room sees them).
-        let mut app = PdfApp { session, map: &mut live.map };
-        if let Err(e) = craft_live::LiveApp::resync(&mut app, live.core.live().doc()) {
-            log::warn!("pdfcraft-live: the first resync failed: {e}");
+        if let Some(replica) = live.core.live().doc() {
+            let mut app = PdfApp { session, map: &mut live.map };
+            if let Err(e) = craft_live::LiveApp::resync(&mut app, replica) {
+                log::warn!("pdfcraft-live: the first resync failed: {e}");
+            }
         }
         Ok(live)
     }
@@ -160,8 +162,9 @@ impl<H: Hub> PdfLive<H> {
 
     /// Rebuild the engine's shared part from the replica (no undo step).
     pub fn resync(&mut self, session: &mut Session) {
+        let Some(replica) = self.core.live().doc() else { return };
         let mut app = PdfApp { session, map: &mut self.map };
-        if let Err(e) = craft_live::LiveApp::resync(&mut app, self.core.live().doc()) {
+        if let Err(e) = craft_live::LiveApp::resync(&mut app, replica) {
             log::warn!("pdfcraft-live: a resync failed: {e}");
         }
     }
@@ -232,16 +235,16 @@ impl<H: Hub> PdfLive<H> {
         if self.map.signed { SIGNED_TEXT.to_owned() } else { self.core.not_editable() }
     }
 
-    /// The shared document.
+    /// The shared document; `None` only while the link holds none (it was given up).
     #[must_use]
-    pub fn replica(&self) -> &PdfDoc {
+    pub fn replica(&self) -> Option<&PdfDoc> {
         self.core.live().doc()
     }
 
-    /// The shared state as a [`Snapshot`].
+    /// The shared state as a [`Snapshot`] (empty while there is no shared document).
     #[must_use]
     pub fn shared(&self) -> Snapshot {
-        self.replica().snapshot()
+        self.replica().map(PdfDoc::snapshot).unwrap_or_default()
     }
 
     /// The `craft-live` session, for what this wrapper does not cover (saves, locks).
