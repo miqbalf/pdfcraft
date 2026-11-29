@@ -53,6 +53,9 @@ pub const LOADING_PAGE_TEXT: &str = "Loading page {page}…";
 pub const DISMISS_TEXT: &str = "Dismiss";
 /// The button on a notice about something deleted (the same label as the engine's Undo step).
 pub const RESTORE_TEXT: &str = "Restore";
+/// In a comment card whose page another editor deleted while it was being written: Post is off
+/// and the text is kept until the page is restored (PX F6).
+pub const DRAFT_PAGE_GONE_TEXT: &str = "This page was deleted. Restore it to post your comment.";
 
 /// How an edit runs while live.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +246,20 @@ pub trait LiveLink {
     fn loading_pages(&self) -> Vec<usize> {
         Vec::new()
     }
+    /// The live id of page `page` (0-based, this window's order), so what must follow the page,
+    /// not its number, can hold on to it (a comment being written, PX F6). `None`: not known.
+    fn page_id(&self, _page: usize) -> Option<String> {
+        None
+    }
+    /// Where page `id` is now (0-based); `None` when it is deleted or not known.
+    fn page_index(&self, _id: &str) -> Option<usize> {
+        None
+    }
+    /// The notice, with Restore, for a comment still being written on page `id`, which another
+    /// editor deleted. `None` when the page is not deleted.
+    fn page_deleted(&mut self, _id: &str) -> Option<LiveNotice> {
+        None
+    }
     fn can_undo(&self) -> bool;
     fn can_redo(&self) -> bool;
     /// Tell the others where this editor is.
@@ -307,6 +324,20 @@ pub fn peer_color(seed: u64) -> Color32 {
 }
 
 impl PdfCraftApp {
+    /// Comments made in this window carry `name` as their author until it closes (the desktop's
+    /// live session: the Nextcloud user the ticket names, not the computer's login, PX). The
+    /// author in settings is kept and saved as it was.
+    pub fn set_session_author(&mut self, name: &str) {
+        let name: String = name.trim().chars().take(200).collect();
+        if name.is_empty() {
+            return;
+        }
+        if self.saved_author.is_none() {
+            self.saved_author = Some(self.comment_prefs.author.clone());
+        }
+        self.comment_prefs.author = name;
+    }
+
     /// The live session's document, when this window has one.
     pub fn live_doc(&self) -> Option<DocId> {
         self.live_link.as_ref().and_then(|l| l.doc())
@@ -327,6 +358,13 @@ impl PdfCraftApp {
     pub fn live_link_frame(&mut self) {
         let Some(mut link) = self.live_link.take() else { return };
         let before = link.doc().and_then(|id| self.session.get(id)).map(|d| d.edit_generation());
+        // A comment card opened since the last pass holds on to its page by id before anything
+        // else lands, so a page moved or deleted meanwhile is told apart from its number.
+        if let Some(id) = link.doc() {
+            for v in self.views.iter_mut().filter(|v| v.id == id) {
+                v.comments.anchor_composer(|page| link.page_id(page));
+            }
+        }
         let tick = link.frame(self);
         if !tick.keep {
             self.live_marks_clear();
@@ -343,6 +381,20 @@ impl PdfCraftApp {
         let mut repaint = tick.changed || !notices.is_empty();
         self.live_notices.extend(notices);
         if let Some(id) = id {
+            // Each comment card follows its page; one whose page was deleted keeps its text, its
+            // Post is off, and the person is told once, with Restore (PX F6).
+            let pages = self.session.get(id).map_or(0, |d| d.info.pages.len());
+            for v in self.views.iter_mut().filter(|v| v.id == id) {
+                let Some(page) = v.comments.anchored_page() else { continue };
+                let at = link.page_index(&page);
+                if let Some(told) = v.comments.follow_composer(at, pages)
+                    && told
+                    && let Some(n) = link.page_deleted(&page)
+                {
+                    self.live_notices.push(n);
+                    repaint = true;
+                }
+            }
             // Another editor's change landed: every view of the document starts from it, at
             // the same place, and the window shows it now, without waiting for input.
             if before.is_some()
@@ -351,6 +403,13 @@ impl PdfCraftApp {
             {
                 for v in self.views.iter_mut().filter(|v| v.id == id) {
                     v.document_changed(&doc.info);
+                    // A field being filled takes the other editor's value unless the person
+                    // typed there; leaving it then writes nothing back (PX F2).
+                    if let Some(focus) = v.forms.focus.as_mut()
+                        && let Some(f) = crate::forms_ui::focused_field(focus, &doc.form)
+                    {
+                        crate::forms_ui::follow_remote(focus, f);
+                    }
                 }
                 repaint = true;
             }
@@ -623,6 +682,8 @@ pub(crate) mod fake {
         pub held: Option<String>,
         /// What Save says, when the host saves the document.
         pub save_line: Option<String>,
+        /// The pages' live ids in this window's order (empty: ids not known).
+        pub ids: Rc<RefCell<Vec<String>>>,
     }
 
     impl FakeLink {
@@ -639,6 +700,7 @@ pub(crate) mod fake {
                 loading: Vec::new(),
                 held: None,
                 save_line: None,
+                ids: Rc::default(),
             }
         }
     }
@@ -714,6 +776,16 @@ pub(crate) mod fake {
         }
         fn edits_held(&self) -> Option<String> {
             self.held.clone()
+        }
+        fn page_id(&self, page: usize) -> Option<String> {
+            self.ids.borrow().get(page).cloned()
+        }
+        fn page_index(&self, id: &str) -> Option<usize> {
+            self.ids.borrow().iter().position(|p| p == id)
+        }
+        fn page_deleted(&mut self, id: &str) -> Option<LiveNotice> {
+            let gone = !self.ids.borrow().iter().any(|p| p == id);
+            gone.then(|| LiveNotice { text: format!("Bob deleted page {id} while you were writing a comment on it"), restore: Some(9) })
         }
     }
 }
@@ -916,5 +988,171 @@ mod tests {
         assert!(live.live.loading_text(1).is_some_and(|t| t.contains('2')), "page 2's content is on its way");
         assert_eq!(live.live.loading_text(0), None);
         assert!(app.views.iter().filter(|v| v.id != doc).all(|v| v.live.peers.is_empty()), "other documents show no one");
+    }
+
+    /// A field this editor has open, with nothing typed, takes another editor's value as it lands,
+    /// and leaving it writes nothing back; typed text stays this editor's to commit (PX F2).
+    #[test]
+    fn a_field_left_without_typing_keeps_the_other_editors_value() {
+        let (mut app, doc, (_, remote)) = app_with(FakeLink::new);
+        let name = |app: &PdfCraftApp| app.session.get(doc).unwrap().form.iter().find(|f| f.name == "name").cloned().unwrap();
+        let field = name(&app);
+        let before = field.value.first().cloned().unwrap_or_default();
+        let peer_value = format!("{before}4");
+        let set = |value: String| -> super::fake::Remote {
+            Box::new(move |app: &mut PdfCraftApp| {
+                let obj = app.session.get(doc).unwrap().form.iter().find(|f| f.name == "name").unwrap().obj;
+                app.session
+                    .apply_remote(doc, &[pdfcraft_engine::RemoteScope::Form], |ed| {
+                        ed.cos_mut()
+                            .update_dict(obj, |d| d.set(b"V".to_vec(), pdfcraft_cos::Object::String(pdfcraft_cos::PdfString::text(&value))))
+                            .map_err(|e| pdfcraft_engine::EditError::Invalid(e.to_string()))
+                    })
+                    .unwrap();
+            })
+        };
+        // Focus on the field, nothing typed; the other editor's value lands.
+        app.views[0].forms.focus = Some(crate::forms_ui::open_focus(&field, 0));
+        remote.borrow_mut().push(set(peer_value.clone()));
+        app.live_link_frame();
+        assert_eq!(name(&app).value.first(), Some(&peer_value), "the value landed");
+        let form = app.session.get(doc).unwrap().form.clone();
+        assert_eq!(app.views[0].forms.focus.as_ref().unwrap().text, peer_value, "the open editor shows it");
+        crate::forms_ui::commit(&mut app.views[0], &form);
+        assert!(app.views[0].pending_edit.is_none(), "leaving the field writes nothing back");
+        // Even when the editor did not follow (the value landed while it opened), leaving an
+        // untouched field writes nothing.
+        let mut stale = crate::forms_ui::open_focus(&field, 0);
+        stale.text = before.clone();
+        assert_eq!(crate::forms_ui::draft_edit(&stale, &form), None);
+        // Typing is kept over a value landing, and commits.
+        let mut typing = crate::forms_ui::open_focus(&name(&app), 0);
+        typing.text = "typed".into();
+        app.views[0].forms.focus = Some(typing);
+        remote.borrow_mut().push(set("later".into()));
+        app.live_link_frame();
+        assert_eq!(app.views[0].forms.focus.as_ref().unwrap().text, "typed");
+        let form = app.session.get(doc).unwrap().form.clone();
+        crate::forms_ui::commit(&mut app.views[0], &form);
+        assert!(matches!(&app.views[0].pending_edit, Some(Edit::SetFieldValue { value: pdfcraft_engine::FieldValue::Text(t), .. }) if t == "typed"));
+    }
+
+    /// Three wide pages, so all of them are in view.
+    fn wide_pages(n: usize) -> Vec<u8> {
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} /MediaBox [0 0 600 120] >>", kids.join(" ")),
+        ];
+        objs.extend((0..n).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_owned()));
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    fn notes_on(app: &PdfCraftApp, page: usize) -> usize {
+        let doc = app.views[0].id;
+        app.session.get(doc).unwrap().info.annotations.iter().filter(|a| a.page == page && a.subtype == "Text").count()
+    }
+
+    /// PX F6: a note being written follows its page, not the page number. When another editor
+    /// deletes the page meanwhile, Post is refused, the text is kept, and a notice offers Restore;
+    /// once the page is back, the note posts onto it.
+    #[test]
+    fn a_comment_whose_page_is_deleted_while_typed_waits_for_restore() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec!["a".into(), "b".into(), "c".into()]));
+        let remote: Rc<RefCell<Vec<super::fake::Remote>>> = Rc::default();
+        let (link_ids, link_remote) = (Rc::clone(&ids), Rc::clone(&remote));
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("live.pdf", None, wide_pages(3)).unwrap();
+            let mut link = FakeLink::new(app.views[0].id);
+            link.ids = link_ids;
+            link.remote = link_remote;
+            app.live_link = Some(Box::new(link));
+            app
+        });
+        h.run_steps(4);
+        let text = "Racing the delete";
+        h.state_mut().views[0].comments.composer =
+            Some(crate::comments::Composer { page: 1, at: [60.0, 80.0], kind: crate::comments::ComposerKind::Note, text: text.into(), focus: false });
+        h.run_steps(2);
+        // A peer deletes page 2 (id "b") while the text is typed.
+        let kept: Rc<RefCell<Option<pdfcraft_cos::Document>>> = Rc::default();
+        let (keep, gone_ids) = (Rc::clone(&kept), Rc::clone(&ids));
+        remote.borrow_mut().push(Box::new(move |app: &mut PdfCraftApp| {
+            let doc = app.views[0].id;
+            app.session
+                .apply_remote(doc, &[], |ed| {
+                    *keep.borrow_mut() = Some(ed.cos_mut().clone());
+                    pdfcraft_organize::delete_pages(ed.cos_mut(), &[1]).map_err(|e| pdfcraft_engine::EditError::Invalid(e.to_string()))
+                })
+                .unwrap();
+            *gone_ids.borrow_mut() = vec!["a".into(), "c".into()];
+        }));
+        h.run_steps(3);
+        assert!(h.state().views[0].comments.composer.as_ref().is_some_and(|c| c.text == text), "the text is kept");
+        assert!(h.state().live_notices().iter().any(|n| n.restore.is_some()), "told, with Restore: {:?}", h.state().live_notices());
+        assert!(h.query_by_label(DRAFT_PAGE_GONE_TEXT).is_some(), "the card says why it can't post");
+        h.get_by_label("Post").click();
+        h.run_steps(2);
+        assert_eq!((0..2).map(|p| notes_on(h.state(), p)).sum::<usize>(), 0, "nothing was posted, on the page in its slot or any other");
+        assert!(h.state().views[0].comments.composer.is_some(), "the card stays open");
+        // Restore: the page comes back, and the note goes onto it.
+        h.get_by_label("Restore").click();
+        let back_ids = Rc::clone(&ids);
+        remote.borrow_mut().push(Box::new(move |app: &mut PdfCraftApp| {
+            let doc = app.views[0].id;
+            let before = kept.borrow_mut().take().unwrap();
+            app.session
+                .apply_remote(doc, &[], |ed| {
+                    *ed.cos_mut() = before;
+                    Ok(())
+                })
+                .unwrap();
+            *back_ids.borrow_mut() = vec!["a".into(), "b".into(), "c".into()];
+        }));
+        h.run_steps(3);
+        assert!(h.query_by_label(DRAFT_PAGE_GONE_TEXT).is_none());
+        h.get_by_label("Post").click();
+        h.run_steps(3);
+        assert_eq!(notes_on(h.state(), 1), 1, "posted on the page it was written on");
+        assert_eq!(notes_on(h.state(), 0) + notes_on(h.state(), 2), 0);
+    }
+
+    /// PX: the "is editing" badge painted on a thumbnail is in the thumbnail's name too, so the
+    /// control channel's `ui.inspect` (and a screen reader) has it.
+    #[test]
+    fn the_editing_badge_is_in_the_thumbnails_name() {
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("live.pdf", None, wide_pages(2)).unwrap();
+            app.set_option("panel", "pages").unwrap();
+            let mut link = FakeLink::new(app.views[0].id);
+            link.peers = vec![LivePeer { name: "Bob".into(), color_seed: 3, page: Some(1), at: None, annot_rect: None, editing: true }];
+            app.live_link = Some(Box::new(link));
+            app
+        });
+        h.run_steps(4);
+        let named: Vec<String> =
+            h.query_all_by_label_contains("Bob is editing").filter_map(|n| n.accesskit_node().label().map(|l| l.to_string())).collect();
+        assert!(named.iter().any(|l| l.starts_with("Page 2")), "{named:?}");
+        assert!(!named.iter().any(|l| l.starts_with("Page 1")), "{named:?}");
     }
 }

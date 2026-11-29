@@ -215,6 +215,22 @@ pub struct CommentView {
     /// Snapshot of `(page, index)` comment slot identity from the last `DocInfo`, used to detect
     /// when an edit removes or shifts `/Annots` entries under an active selection or editor.
     pub(crate) slots: std::collections::HashMap<(usize, usize), CommentSlot>,
+    /// While live: the page the composer's new comment goes on, by its live id, so the card
+    /// follows the page rather than its number, and holds its post while the page is deleted
+    /// (PX F6).
+    pub(crate) anchor: Option<ComposerAnchor>,
+}
+
+/// The page a comment being written belongs to, while live.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ComposerAnchor {
+    /// The page's live id.
+    pub id: String,
+    /// Another editor deleted the page: Post is off until it is restored.
+    pub gone: bool,
+    /// The card's anchor point when it was taken: a card opened in its place since (with no
+    /// pass in between) is another comment, and takes its own page.
+    pub at: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +253,51 @@ pub(crate) enum EditorFocus {
 }
 
 impl CommentView {
+    /// Hold on to the page of a new comment's card by its live id (`id_of` a page number), once;
+    /// forget it when the card is gone. An edit of an existing comment follows that comment.
+    pub(crate) fn anchor_composer(&mut self, id_of: impl Fn(usize) -> Option<String>) {
+        match &self.composer {
+            Some(c) if !matches!(c.kind, ComposerKind::Edit(_)) => {
+                if self.anchor.as_ref().is_none_or(|a| a.at != c.at) {
+                    self.anchor = id_of(c.page).map(|id| ComposerAnchor { id, gone: false, at: c.at });
+                }
+            }
+            _ => self.anchor = None,
+        }
+    }
+
+    /// The live id of the page the open card's comment goes on.
+    pub(crate) fn anchored_page(&self) -> Option<String> {
+        let c = self.composer.as_ref()?;
+        self.anchor.as_ref().filter(|a| a.at == c.at).map(|a| a.id.clone())
+    }
+
+    /// The anchored page is now at `at` (`None`: deleted), of `pages`: the card moves with it.
+    /// `Some(true)` when the page has just gone (the person is to be told), `None` with no card.
+    pub(crate) fn follow_composer(&mut self, at: Option<usize>, pages: usize) -> Option<bool> {
+        let c = self.composer.as_mut()?;
+        let a = self.anchor.as_mut().filter(|a| a.at == c.at)?;
+        match at {
+            Some(i) => {
+                c.page = i;
+                a.gone = false;
+                Some(false)
+            }
+            None => {
+                // Shown on a page still there, so the text stays in view.
+                c.page = c.page.min(pages.saturating_sub(1));
+                let newly = !a.gone;
+                a.gone = true;
+                Some(newly)
+            }
+        }
+    }
+
+    /// The page of the comment being written was deleted by another editor: it can't be posted.
+    pub(crate) fn composer_page_gone(&self) -> bool {
+        self.composer.as_ref().is_some_and(|c| self.anchor.as_ref().is_some_and(|a| a.gone && a.at == c.at))
+    }
+
     /// Initial commenting state for `info`, recording its current annotation slots.
     pub(crate) fn from_info(info: &DocInfo) -> Self {
         Self { slots: Self::snapshot_slots(info), ..Default::default() }

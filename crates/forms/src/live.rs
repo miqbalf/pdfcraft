@@ -166,6 +166,29 @@ pub fn values(doc: &Document) -> BTreeMap<String, FieldValue> {
     out
 }
 
+/// The fields each peer works out for itself (PX finding F1): those with a Calculate formula
+/// PdfCraft runs without a script engine (`AFSimple_Calculate`, simplified field notation). Their
+/// values are not shared: a value computed from one peer's view of the form is stale on another,
+/// and the last write would win. Instead each peer, and the document service's save, runs the
+/// form's calculations once other people's values land ([`recalculate_derived`]). Fields whose
+/// calculation is a custom script are not in this set: they need the JavaScript engine, so their
+/// computed value is still shared as it is.
+#[must_use]
+pub fn derived(doc: &Document) -> std::collections::BTreeSet<String> {
+    fields(doc)
+        .into_iter()
+        .filter(|f| f.actions.calculate != crate::af::Calculate::None && f.actions.scripts.calculate.is_none())
+        .map(|f| f.name)
+        .collect()
+}
+
+/// Run the form's calculations (in its calculation order) after other people's values landed, so
+/// the [`derived`] fields follow them. Custom calculation scripts are left as they are (no script
+/// engine here). Returns how many fields changed; writes nothing when every result is unchanged.
+pub fn recalculate_derived(doc: &mut Document) -> Result<usize, FormError> {
+    crate::recalculate(doc)
+}
+
 /// The value [`values`] lists for `f`.
 fn value_of(f: &Field) -> Option<FieldValue> {
     match f.kind {

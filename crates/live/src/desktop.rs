@@ -293,6 +293,15 @@ impl SessionFile {
         claims(&self.ticket)?.get("uid")?.as_str().filter(|u| !u.is_empty()).map(str::to_owned)
     }
 
+    /// Who comments are by in this window: the Nextcloud user the ticket names (its display name,
+    /// `dsp`, else the session's display name, else its user id), never the computer's login.
+    #[must_use]
+    pub fn author(&self) -> Option<String> {
+        let claims = claims(&self.ticket);
+        let text = |k: &str| claims.as_ref()?.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        text("dsp").or_else(|| self.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).or_else(|| text("uid"))
+    }
+
     /// The room's blob routes (K2/K3 `PUT|GET …/live/blob/<room>`) with the session's ticket,
     /// for [`crate::PdfLive::set_blob_client`]: beside `base.url` when it is on the server (so a
     /// server without pretty URLs keeps its `/index.php`), otherwise under the server's
@@ -925,6 +934,21 @@ mod tests {
         assert_eq!(parse(b"not json"), Err(SessionError::Unreadable));
         let no_ticket = String::from_utf8(file("")).unwrap().replace(r#""ticket":"t.s","#, "");
         assert_eq!(parse(no_ticket.as_bytes()), Err(SessionError::Missing("ticket")));
+    }
+
+    /// PX: desktop comments are by the Nextcloud user the ticket names, not the computer's login.
+    #[test]
+    fn the_comment_author_is_the_user_the_ticket_names() {
+        let ticket = |claims: &str| format!("{}.sig", URL_SAFE_NO_PAD.encode(claims));
+        let mut s = with_relay("/craft");
+        s.ticket = ticket(r#"{"uid":"ann","dsp":"Ann Lee","perm":31}"#);
+        assert_eq!(s.author().as_deref(), Some("Ann Lee"));
+        s.ticket = ticket(r#"{"uid":"ann","perm":31}"#);
+        assert_eq!(s.author().as_deref(), Some("A"), "the session's display name next");
+        s.display_name = None;
+        assert_eq!(s.author().as_deref(), Some("ann"), "then the user id");
+        s.ticket = "t.s".into();
+        assert_eq!(s.author(), None, "a ticket that does not read names nobody");
     }
 
     #[test]

@@ -42,7 +42,13 @@ pub fn read_roots(doc: &Document, roots: &[RootName]) -> Snapshot {
         (s.annots, s.unread) = read_annots(doc, &pages);
     }
     if roots.contains(&RootName::Fields) {
-        s.fields = forms::values(doc).into_iter().filter_map(|(name, v)| Some((name, one(VALUE, serde_json::to_value(v).ok()?)))).collect();
+        // Calculated fields are worked out by each peer, not shared (PX F1; `forms::derived`).
+        let derived = forms::derived(doc);
+        s.fields = forms::values(doc)
+            .into_iter()
+            .filter(|(name, _)| !derived.contains(name))
+            .filter_map(|(name, v)| Some((name, one(VALUE, serde_json::to_value(v).ok()?))))
+            .collect();
     }
     if roots.contains(&RootName::Forms) {
         s.forms = read_forms(doc);

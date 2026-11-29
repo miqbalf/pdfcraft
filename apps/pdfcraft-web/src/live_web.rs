@@ -323,6 +323,18 @@ impl LiveLink for WebLive {
         self.inner.as_ref().map(LiveLink::busy_pages).unwrap_or_default()
     }
 
+    fn page_id(&self, page: usize) -> Option<String> {
+        self.inner.as_ref()?.page_id(page)
+    }
+
+    fn page_index(&self, id: &str) -> Option<usize> {
+        self.inner.as_ref()?.page_index(id)
+    }
+
+    fn page_deleted(&mut self, id: &str) -> Option<LiveNotice> {
+        self.inner.as_mut()?.page_deleted(id)
+    }
+
     fn loading_pages(&self) -> Vec<usize> {
         self.inner.as_ref().map(LiveLink::loading_pages).unwrap_or_default()
     }

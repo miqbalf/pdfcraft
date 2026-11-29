@@ -700,6 +700,9 @@ pub struct PdfCraftApp {
     pub live_link: Option<Box<dyn live_view::LiveLink>>,
     /// The live session's notices, kept until used or dismissed.
     pub(crate) live_notices: Vec<live_view::LiveNotice>,
+    /// The comment author from settings while a session names its own ([`Self::set_session_author`]):
+    /// settings keep this one.
+    pub(crate) saved_author: Option<String>,
     /// Digital ID files the user has created or added.
     pub digital_ids: Vec<DigitalIdEntry>,
     /// Signatures panel: expanded entries (field names).

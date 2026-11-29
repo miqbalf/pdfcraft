@@ -39,6 +39,12 @@ pub fn page_kept_text(name: &str, page: usize) -> String {
     format!("{name} deleted page {page}; your comment is kept with it")
 }
 
+/// A comment I was still writing on a page a peer deleted: it was not posted (PX F6).
+#[must_use]
+pub fn draft_page_deleted_text(name: &str, page: usize) -> String {
+    format!("{name} deleted page {page} while you were writing a comment on it; restore the page to post it")
+}
+
 /// A change of mine landed in a comment a peer deleted.
 #[must_use]
 pub fn annot_kept_text(name: &str) -> String {

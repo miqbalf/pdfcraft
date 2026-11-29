@@ -470,7 +470,22 @@ fn land_values(doc: &mut Document, snap: &Snapshot, names: &[String], out: &mut 
     if changes.is_empty() {
         return;
     }
+    // A calculated field's value is worked out here, never taken from a peer (PX F1): an older
+    // peer may still send one, computed from its own view of the form.
+    let derived = forms::derived(doc);
+    changes.retain(|name, _| !derived.contains(name));
+    if changes.is_empty() {
+        return;
+    }
     let applied = forms::set_values(doc, &changes, ScriptPolicy::FormatOnly);
+    // The form's calculations follow the values that landed, on every peer and in the document
+    // service's save, so concurrent fills of the fields a total reads give the same total
+    // everywhere. Nothing landed, nothing recalculated: joining a room changes no value.
+    if !applied.changed.is_empty()
+        && let Err(e) = forms::recalculate_derived(doc)
+    {
+        log::debug!("pdfcraft-live: the form's calculations did not run: {e}");
+    }
     for (name, why) in applied.refused {
         // A value for a field that is deleted, not here yet, or out of the form while its pages are
         // deleted is not a refusal to tell: it lands once the field is back.

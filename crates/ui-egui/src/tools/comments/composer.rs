@@ -33,6 +33,9 @@ pub(crate) fn composer(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, 
     let anchor = cx.to_screen(c.at);
     let viewport = view.viewport_rect();
     let t = Tokens::get(ctx);
+    // Live: another editor deleted the page while this was typed (PX F6). The text stays, Post
+    // waits for the page's Restore (the notice beside the document has it).
+    let page_gone = view.comments.composer_page_gone();
     let mut post = false;
     let mut cancel = false;
     let c = view.comments.composer.as_mut()?;
@@ -85,10 +88,14 @@ pub(crate) fn composer(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, 
             if keys.pressed(ui.ctx(), egui::Key::Escape) {
                 cancel = true;
             }
+            if page_gone {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(tl!(crate::live_view::DRAFT_PAGE_GONE_TEXT)).font(theme::regular(11.5)).color(t.text_muted));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_post = !c.text.trim().is_empty() || matches!(c.kind, ComposerKind::Edit(_));
+                    let can_post = (!c.text.trim().is_empty() || matches!(c.kind, ComposerKind::Edit(_))) && !page_gone;
                     if ui
                         .add_enabled(
                             can_post,
@@ -108,12 +115,14 @@ pub(crate) fn composer(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, 
     });
     if cancel {
         view.comments.composer = None;
+        view.comments.anchor = None;
         return None;
     }
-    if !post {
+    if !post || view.comments.composer_page_gone() {
         return None;
     }
     let c = view.comments.composer.take()?;
+    view.comments.anchor = None;
     let typewriter_edit = matches!(c.kind, ComposerKind::Edit(index) if info.annotations.iter().any(|a|
         a.page == page && a.index == index && a.subtype == "FreeText" && a.intent.as_deref() == Some("FreeTextTypeWriter")
     ));

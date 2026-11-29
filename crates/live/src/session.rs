@@ -233,6 +233,21 @@ impl<H: Hub> PdfLive<H> {
         out
     }
 
+    /// When page `id` is deleted in the shared document: the notice, with Restore, for a comment
+    /// still being written on it (PX F6: it is not posted elsewhere). `None` when it is not
+    /// deleted.
+    #[must_use]
+    pub fn page_deleted(&self, id: &str) -> Option<Notice> {
+        let snap = self.shared();
+        if !snap.is_deleted(crate::schema::RootName::Pages, id) {
+            return None;
+        }
+        let by = snap.pages.get(id).and_then(|e| e.get(crate::schema::DEL_BY)).and_then(Value::as_str).unwrap_or("");
+        let n = snap.all_pages_in_order().iter().position(|p| p == id).map_or(0, |i| i + 1);
+        let text = crate::tomb::draft_page_deleted_text(&self.map.tombs.name(by), n);
+        Some(Notice { text, restore: Some(Tomb { root: crate::schema::RootName::Pages, id: id.to_owned() }) })
+    }
+
     /// Bring back a deleted item (one undo step), shared at the next flush.
     pub fn restore(&mut self, tomb: Tomb) {
         self.core.queue().push(PdfEdit::Restore(tomb));

@@ -601,6 +601,9 @@ impl Session {
         if (rewrites(&next) && !rewrites(&editor.cos)) || (signed && next.is_modified() && next.revisions().is_empty()) {
             return Err(EditError::Invalid("a remote change would rewrite the whole file; the document was not changed".into()));
         }
+        // A change that wrote nothing new (a join landing what the file already holds) leaves
+        // the document as clean as it was: no "unsaved changes" with no edit (PX).
+        let changed = !same_objects(&editor.cos, &next);
         let previous = std::mem::replace(&mut editor.cos, next);
         let refreshed = guard(|| Self::refresh_remote(doc, scopes)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
@@ -612,7 +615,7 @@ impl Session {
             }
             return Err(e);
         }
-        doc.dirty = true;
+        doc.dirty |= changed;
         doc.generation += 1;
         if let Ok(mut runtime) = doc.js_runtime.lock() {
             runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
@@ -664,6 +667,25 @@ impl Session {
         self.live_forget_history(id);
         Ok(run)
     }
+}
+
+/// Whether two object graphs of one document hold the same objects and trailer: the same edited
+/// object numbers, each with the same generation and value. Untouched objects share their
+/// storage, so most are told apart by pointer.
+fn same_objects(a: &pdfcraft_cos::Document, b: &pdfcraft_cos::Document) -> bool {
+    let nums = b.modified_objects();
+    if a.modified_objects() != nums || a.encryption_changed() != b.encryption_changed() || a.trailer() != b.trailer() {
+        return false;
+    }
+    nums.into_iter().all(|n| {
+        let generation = b.generation(n);
+        if a.generation(n) != generation {
+            return false;
+        }
+        let r = ObjRef::new(n, generation);
+        let (x, y) = (a.get(r), b.get(r));
+        Arc::ptr_eq(&x, &y) || *x == *y
+    })
 }
 
 #[cfg(test)]
