@@ -23,6 +23,10 @@ on:
         description: "Tag and publish a GitHub Release (main only); false keeps the builds as run artifacts"
         type: boolean
         default: false
+      live_build:
+        description: "PDFCRAFT_LIVE_BUILD: the live build id of the web PdfCraft the desktop app must join (1-40 letters and digits; the relay refuses a different one). Empty (the default until the web build id exists): no id is baked in"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -37,6 +41,10 @@ env:
   UPSTREAM_TITLE: "PdfCraft"
   # storytold/craft-fonts commit, checked out as ../craft-fonts (empty: the app embeds none).
   CRAFT_FONTS_REF: "b076417b5880bd4154bd22f00695b1d28c6bea83"
+  # The live_build input. Each build job checks it first and only then sets PDFCRAFT_LIVE_BUILD,
+  # which is baked in at compile time (room schema pdfcraft/1_<id>; see
+  # .github/scripts/udincraft-live-build.sh). A push run has no inputs: empty, no id.
+  LIVE_BUILD_INPUT: ${{ inputs.live_build }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
@@ -55,6 +63,9 @@ jobs:
           persist-credentials: false
       - name: Version
         run: echo "APP_VERSION=$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml)" >>"$GITHUB_ENV"
+      - name: Check the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh check
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -68,6 +79,9 @@ jobs:
         run: bash .github/scripts/udincraft-build-inputs.sh
       - name: Build and package (universal, ad-hoc signed, not notarized)
         run: packaging/macos/package.sh --arch universal
+      - name: The binaries carry the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh binaries target/macos-package/*.app/Contents/MacOS/* target/macos-package/bin/*
       - name: Zip the app, check both, the DMG and the zip
         id: check
         run: |
@@ -119,6 +133,9 @@ jobs:
           persist-credentials: false
       - name: Version
         run: echo "APP_VERSION=$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml)" >>"$GITHUB_ENV"
+      - name: Check the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh check
       - name: Build dependencies
         run: |
           sudo apt-get update
@@ -137,6 +154,9 @@ jobs:
         run: bash .github/scripts/udincraft-build-inputs.sh
       - name: Build and package (AppImage, tar.gz)
         run: packaging/linux/package.sh --formats "appimage tar"
+      - name: The binaries carry the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh binaries target/linux-package/root/usr/bin/"$APP" target/linux-package/root/usr/bin/"$APP"-cli
       - name: Add the user install script to the tarball
         run: |
           set -euo pipefail
@@ -194,6 +214,9 @@ jobs:
       - name: Version
         shell: bash
         run: echo "APP_VERSION=$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml)" >>"$GITHUB_ENV"
+      - name: Check the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh check
       - name: Rust toolchain
         shell: bash
         run: |
@@ -214,6 +237,9 @@ jobs:
       - name: Build and package (unsigned MSI and portable zip)
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch x64
+      - name: The binaries carry the live build id
+        shell: bash
+        run: bash .github/scripts/udincraft-live-build.sh binaries target/windows-package/x64/"$APP".exe target/windows-package/x64/"$APP"-cli.exe
       - name: Check the portable zip
         shell: pwsh
         run: |
@@ -280,6 +306,12 @@ jobs:
             echo
             awk '/^## Fork notes/{p=1;next} p&&/^## /{exit} p' README.md
             echo
+            if [[ "$LIVE_BUILD_INPUT" =~ ^[A-Za-z0-9]{1,40}$ ]]; then
+              echo "## Live editing"
+              echo
+              echo "Live editing works with servers running PdfCraft web build $LIVE_BUILD_INPUT: this build joins only rooms of that web build (\`pdfcraft/1_$LIVE_BUILD_INPUT\`)."
+              echo
+            fi
             echo "## Downloads"
             echo
             echo "macOS 11 or later, Intel and Apple silicon (one universal app):"
