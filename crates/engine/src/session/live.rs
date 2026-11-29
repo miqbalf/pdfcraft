@@ -509,6 +509,15 @@ impl Session {
         self.get(id)?.editor.as_ref().map(|e| &e.cos)
     }
 
+    /// The live room's saver has stored every change of document `id` (the host checked its
+    /// save marker): the document is not dirty, so closing does not ask to save it. Undo history
+    /// and the file under the document are kept; the next change makes it dirty again.
+    pub fn mark_saved_live(&mut self, id: DocId) {
+        if let Ok(doc) = self.doc_mut(id) {
+            doc.dirty = false;
+        }
+    }
+
     /// Whether document `id` has a live undo hook.
     pub fn has_live_undo_hook(&self, id: DocId) -> bool {
         self.live.undo_hooks.contains_key(&id)

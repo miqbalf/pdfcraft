@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+use craft_collab::Hub;
 use pdfcraft_engine::{DocId, Edit, Session};
 use pdfcraft_live::desktop::{self, Desk, DeskEvent, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
 use pdfcraft_live::{Gate, PdfLive};
@@ -21,11 +22,12 @@ use serde_json::{Value, json};
 
 /// The window's live session. Fields drop in order: the session, then the runtime its links
 /// run on.
-pub struct DesktopLive {
-    live: PdfLive<DesktopHub>,
+pub struct DesktopLive<H: Hub = DesktopHub> {
+    live: PdfLive<H>,
     desk: Desk,
     file: SessionFile,
-    _runtime: Runtime,
+    /// The links' runtime (none for a test hub).
+    _runtime: Option<Runtime>,
 }
 
 /// Opens the launcher's working copy (the first of `files`, removed from it) in `app`: live when
@@ -101,7 +103,7 @@ fn start(app: &mut PdfCraftApp, session: &Path, file: &SessionFile, relay: &str,
     if !file.saver {
         app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned());
     }
-    Ok(DesktopLive { live, desk: Desk::new(session, file, Box::new(Monotonic::default())), file: file.clone(), _runtime: runtime })
+    Ok(DesktopLive { live, desk: Desk::new(session, file, Box::new(Monotonic::default())), file: file.clone(), _runtime: Some(runtime) })
 }
 
 /// `HH:MM` in local time.
@@ -109,7 +111,7 @@ fn hhmm(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t).format("%H:%M").to_string()
 }
 
-impl LiveDesk for DesktopLive {
+impl<H: Hub + 'static> LiveDesk for DesktopLive<H> {
     fn doc(&self) -> DocId {
         self.live.doc()
     }
@@ -135,6 +137,11 @@ impl LiveDesk for DesktopLive {
             Some(DeskEvent::Restarted) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::RESTARTED_TEXT).to_owned()),
             Some(DeskEvent::NotSaving) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned()),
             Some(DeskEvent::Renewed) | None => {}
+        }
+        // The room's saver has stored every edit this window made: closing need not ask to save.
+        let doc = self.live.doc();
+        if self.live.core().saved().is_some() && self.live.core().edits_saved() && app.session.get(doc).is_some_and(|d| d.dirty) {
+            app.session.mark_saved_live(doc);
         }
         true
     }
@@ -269,5 +276,96 @@ mod tests {
         assert!(app.save_active(pdfcraft_ui_egui::SaveTarget::InPlace));
         assert_eq!(std::fs::read(&file).unwrap(), before, "Save wrote the working copy");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A window in a room of the in-memory relay, beside the room's saver, both joined.
+    struct Room {
+        dir: PathBuf,
+        app: PdfCraftApp,
+        saver: (Session, DocId, PdfLive<craft_live::testing::MemHub>),
+        relay: craft_live::testing::MemRelay,
+    }
+
+    impl Room {
+        fn new(name: &str) -> Room {
+            use craft_live::testing::{MemRelay, ROOM};
+            let (dir, session, file) = setup(name, 1, None);
+            let sf = desktop::read(Path::new(&session)).unwrap();
+            let relay = MemRelay::new();
+            let mut app = PdfCraftApp::new();
+            app.open_bytes("Doc.pdf", Some(file), FORM.to_vec()).unwrap();
+            let doc = app.views[0].id;
+            let live = PdfLive::start(relay.connect("ann", "Ann", true), ROOM, &mut app.session, doc, "ann", pdfcraft_live::Access::Edit).unwrap();
+            let desk = Desk::new(Path::new(&session), &sf, Box::new(Monotonic::default()));
+            app.live_desk = Some(Box::new(DesktopLive { live, desk, file: sf, _runtime: None }));
+            let mut s = Session::new();
+            let sdoc = s.open("Doc.pdf", None, std::sync::Arc::new(FORM.to_vec()), None).unwrap();
+            let uid = craft_live::SERVICE_UID;
+            let saver = PdfLive::start(relay.connect(uid, uid, true), ROOM, &mut s, sdoc, uid, pdfcraft_live::Access::Edit).unwrap();
+            let mut room = Room { dir, app, saver: (s, sdoc, saver), relay };
+            room.pump();
+            assert_eq!(room.desk().edits_held(), None, "joined");
+            room
+        }
+
+        fn desk(&self) -> &dyn LiveDesk {
+            self.app.live_desk.as_deref().unwrap()
+        }
+
+        /// The window's frames and the saver's pumps until the relay is quiet.
+        fn pump(&mut self) {
+            for _ in 0..40 {
+                let mut d = self.app.live_desk.take().unwrap();
+                assert!(d.frame(&mut self.app), "the session ended");
+                self.app.live_desk = Some(d);
+                let (s, _, live) = &mut self.saver;
+                live.pump(s);
+            }
+        }
+
+        fn dirty(&self) -> bool {
+            self.app.session.get(self.app.views[0].id).unwrap().dirty
+        }
+    }
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A page content edit is ordered (lane PO): the desk hands it to `run_content` and the
+    /// engine does not run it on its own.
+    #[test]
+    fn a_page_content_edit_goes_to_the_ordered_queue() {
+        let mut room = Room::new("ordered");
+        let edit = Edit::EditTextLine { page: 0, line: 0, text: "x".into() };
+        assert_eq!(pdfcraft_live::gate(&edit), Gate::Ordered);
+        let mut d = room.app.live_desk.take().unwrap();
+        let route = d.route(&room.app.session, &edit);
+        assert!(matches!(route, LiveRoute::Taken), "{route:?}");
+        assert_eq!(d.state()["content_pending"], true, "queued for its page lock");
+        room.app.live_desk = Some(d);
+    }
+
+    /// Once the room's saver has stored this window's edit, the document is not dirty: closing
+    /// does not ask to save. A newer edit makes it dirty again.
+    #[test]
+    fn a_save_by_the_rooms_saver_clears_the_dirty_flag() {
+        use pdfcraft_engine::{NewAnnotation, NoteIcon, Shape, Style};
+        let mut room = Room::new("dirty");
+        let note = |text: &str| {
+            let shape = Shape::Note { at: [40.0, 200.0], icon: NoteIcon::Comment };
+            Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: text.into(), author: "Ann".into() })
+        };
+        assert!(room.app.apply_edit(note("one")));
+        room.pump();
+        assert!(room.dirty(), "not saved yet");
+        let seq = room.relay.seq();
+        room.saver.2.core_mut().announce_saved(seq, "e1").unwrap();
+        room.pump();
+        assert!(!room.dirty(), "the saver stored it");
+        assert!(room.app.apply_edit(note("two")));
+        assert!(room.dirty(), "a newer edit is not saved yet");
     }
 }

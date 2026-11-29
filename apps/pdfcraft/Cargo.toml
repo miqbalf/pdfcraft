@@ -23,6 +23,8 @@ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"
 serde_json = { workspace = true }
 # `--live-session`: the launcher's live session over the native socket hub (lane PF).
 pdfcraft-live = { workspace = true, features = ["native-hub"] }
+# The hub trait the live session is generic over (its tests use the in-memory relay).
+craft-collab = { workspace = true }
 # Records from every crate go to standard error and the log file (src/logging.rs).
 log = { workspace = true }
 # The log timestamp goes through chrono (no hand-rolled calendar code).
@@ -46,6 +48,8 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+# The in-memory relay, so the live session's tests join a room with no server.
+craft-live = { workspace = true, features = ["test-util"] }
 # Waits for wgpu's adapter, device and error-scope futures in tests (already in the tree through wgpu).
 pollster = "1.0"
 

@@ -330,6 +330,50 @@ mod native {
         assert!(matches!(done(&mut store), BlobDone::Got { result: Err(BlobError::NotLive), .. }));
     }
 
+    /// A blob route that answers with a redirect to another host is refused: the client does
+    /// not follow it, so the ticket never reaches the other host.
+    #[test]
+    fn a_redirected_blob_request_is_refused_and_the_ticket_stays_home() {
+        // The other host: records any connection at all.
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://127.0.0.1:{}/stolen", elsewhere.local_addr().unwrap().port());
+        elsewhere.set_nonblocking(true).unwrap();
+        // The server: one 302 to the other host per request.
+        let home = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://127.0.0.1:{}", home.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for stream in home.incoming().take(2) {
+                let stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let h = h.trim_end().to_ascii_lowercase();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let mut out = stream;
+                write!(out, "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let mut store = blobs(&server, "secret.ticket");
+        let data = b"a page package".to_vec();
+        let sha = pdfcraft_live::schema::hex(&desktop::base_sha256(&data));
+        store.put(&sha, std::sync::Arc::new(data));
+        assert!(matches!(done(&mut store), BlobDone::Put { result: Err(BlobError::Refused(_)), .. }));
+        store.get(&sha);
+        assert!(matches!(done(&mut store), BlobDone::Got { result: Err(BlobError::Refused(_)), .. }));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(elsewhere.accept().is_err(), "the redirect was followed to the other host");
+    }
+
     mod relay {
         //! A real collab-craft relay: a desktop window from a session file (the relay on the
         //! server, the background hub inside a renewing one, the base checked) beside a client

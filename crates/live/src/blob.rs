@@ -103,6 +103,8 @@ fn status_error(status: u16, body: &[u8]) -> BlobError {
     match status {
         404 => BlobError::NotFound,
         409 => BlobError::NotLive,
+        // The routes never redirect; one is not followed (the ticket stays on this host).
+        300..=399 => BlobError::Refused(format!("redirect (status {status})")),
         401 | 403 | 413 => BlobError::Refused(if code.is_empty() { format!("status {status}") } else { code }),
         _ => BlobError::Failed(if code.is_empty() { format!("status {status}") } else { code }),
     }
@@ -292,7 +294,17 @@ mod native {
     impl HttpBlobs {
         #[must_use]
         pub fn new(routes: BlobRoutes) -> HttpBlobs {
-            let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(120))).build();
+            // K3's routes never redirect, and every request carries the ticket: a redirect is an
+            // answer (3xx, refused), never followed to another host. TLS is checked against the
+            // system's roots (`platform-verifier`, the feature the workspace's ureq already has).
+            let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
+            let config = ureq::Agent::config_builder()
+                .tls_config(tls)
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .timeout_global(Some(std::time::Duration::from_secs(120)))
+                .build();
             HttpBlobs { routes: Arc::new(Mutex::new(routes)), agent: config.into(), done: Arc::default() }
         }
 
