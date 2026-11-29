@@ -98,7 +98,7 @@ pub(crate) fn keep_listed(doc: &mut Document, obj: ObjRef, calculates: bool) -> 
 }
 
 /// Write `/CO` (none when `co` is empty), creating the form if needed.
-fn write_co(doc: &mut Document, co: Vec<Object>) -> Result<(), FormError> {
+pub(crate) fn write_co(doc: &mut Document, co: Vec<Object>) -> Result<(), FormError> {
     let af_ref = crate::author::ensure_form(doc)?;
     doc.update_dict(af_ref, |d| {
         if co.is_empty() {

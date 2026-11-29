@@ -796,3 +796,97 @@ fn live_annotation_props_survive_hostile_input() {
     }
     assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
 }
+
+/// One page with a text field and a radio group, for the live form sweep.
+fn form_pdf() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [5 0 R 7 0 R] >>",
+        "<< /Fields [5 0 R 6 0 R] /DA (/Helv 0 Tf 0 g) >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 10 200 30] /P 3 0 R >>",
+        "<< /FT /Btn /T (pick) /Ff 32768 /Kids [7 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [10 50 30 70] /P 3 0 R >>",
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut at = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        at.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for a in at {
+        out.extend_from_slice(format!("{a:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Live field props, ids and values (PB2) arrive from other peers: every zoo value, whole or in
+/// each key of valid props, is parsed and, when it parses, applied to a form, with no panic. Props
+/// that parse but break a bound are refused by the upsert.
+#[test]
+fn live_field_props_and_values_survive_hostile_input() {
+    use pdfcraft_forms::FieldValue;
+    use pdfcraft_forms::live::{self, FieldId, FieldProps, ScriptPolicy};
+
+    let bytes = Arc::new(form_pdf());
+    let open = || pdfcraft_cos::Document::open(bytes.clone()).expect("fixture");
+    let doc = open();
+    let target = live::field_id(&doc, pdfcraft_forms::fields(&doc).first().expect("a field"));
+    let good = serde_json::to_value(live::props(&doc, &target).expect("props")).expect("json");
+    let keys: Vec<String> = good.as_object().expect("object").keys().cloned().collect();
+    let mut failures = Vec::new();
+    let mut try_props = |v: &Value| {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let Ok(p) = serde_json::from_value::<FieldProps>(v.clone()) else { return };
+            for id in [Some(target), Some(FieldId::Live(1)), None] {
+                let mut d = open();
+                let _ = live::upsert_field(&mut d, id.as_ref(), &p);
+            }
+        }));
+        if r.is_err() {
+            failures.push(format!("panic on props {}", v.to_string().chars().take(200).collect::<String>()));
+        }
+    };
+    for bad in zoo() {
+        try_props(&bad);
+        for key in &keys {
+            let mut obj = good.as_object().cloned().expect("object");
+            obj.insert(key.clone(), bad.clone());
+            try_props(&Value::Object(obj));
+        }
+    }
+    // Ids and values, whole and as the value of each field.
+    for bad in zoo() {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let _ = serde_json::from_value::<FieldId>(bad.clone());
+            let mut d = open();
+            if let Ok(id) = serde_json::from_value::<FieldId>(bad.clone()) {
+                let _ = live::remove_field(&mut d, &id);
+                let _ = live::set_tab_order_ids(&mut d, &[id]);
+                let _ = live::set_calculation_order_ids(&mut d, &[id]);
+            }
+            for name in ["name", "pick", "nope"] {
+                for v in [
+                    bad.clone(),
+                    json!({ "Text": bad.clone() }),
+                    json!({ "Choice": bad.clone() }),
+                    json!({ "Radio": bad.clone() }),
+                    json!({ "ChoiceIndices": bad.clone() }),
+                ] {
+                    if let Ok(v) = serde_json::from_value::<FieldValue>(v) {
+                        let mut changes = std::collections::BTreeMap::new();
+                        changes.insert(name.to_string(), v);
+                        let _ = live::set_values(&mut d, &changes, ScriptPolicy::FormatOnly);
+                    }
+                }
+            }
+        }));
+        if r.is_err() {
+            failures.push(format!("panic on id or value {}", bad.to_string().chars().take(200).collect::<String>()));
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s); the first is: {}", failures.len(), failures.first().map_or("", String::as_str));
+}

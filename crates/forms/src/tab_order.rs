@@ -157,10 +157,18 @@ pub fn move_in_tab_order(doc: &mut Document, name: &str, earlier: bool) -> Resul
     let j = if earlier { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < order.len()) };
     let Some(j) = j else { return Ok(()) };
     order.swap(i, j);
+    let order: Vec<usize> = order.into_iter().map(|(_, fi)| fi).collect();
+    write_page_order(doc, &all, page, &order)
+}
+
+/// Put the widgets of page `page` (0-based) in `/Annots` in the order of the fields `order` (indexes
+/// into `all`, the form as read), each field's own widgets in their current tab order; other
+/// annotations keep their places. The page switches to annotation order (`/Tabs` removed).
+pub(crate) fn write_page_order(doc: &mut Document, all: &[Field], page: usize, order: &[usize]) -> Result<(), FormError> {
     // The widgets of this page in the new order, preserving each field's relative widget tab order.
     let mut widgets: Vec<ObjRef> = Vec::new();
     let mut queued = std::collections::HashSet::new();
-    for &(_, fi) in &order {
+    for &fi in order {
         if let Some(g) = all.get(fi) {
             let mut own: Vec<(usize, ObjRef)> = g.widgets.iter().filter(|w| w.page == Some(page)).map(|w| (w.tab, w.obj)).collect();
             own.sort_by_key(|&(tab, _)| tab);

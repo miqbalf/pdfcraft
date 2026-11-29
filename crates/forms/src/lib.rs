@@ -22,6 +22,7 @@ pub mod appearance;
 mod author;
 mod calc_order;
 pub mod detect;
+pub mod live;
 mod scripting;
 pub mod table;
 pub use actions::{FieldAction, Trigger, field_action_chains, field_actions, set_field_actions, widget_scripts};
@@ -78,7 +79,8 @@ pub enum FormError {
     Cos(#[from] pdfcraft_cos::CosError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
     CheckBox,
@@ -369,7 +371,7 @@ impl Field {
 }
 
 /// A value to put in a field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FieldValue {
     Text(String),
     /// Check box: checked or not.

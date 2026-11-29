@@ -28,6 +28,11 @@ pub use look::{
 };
 pub(crate) use tree::{ensure_form, form_fonts_as_objects};
 
+/// Put `field` in the field tree under the full name `parts`, making parent fields as needed.
+pub(crate) fn attach_field(doc: &mut Document, af: ObjRef, field: ObjRef, parts: &[&str]) -> Result<(), FormError> {
+    tree::attach(doc, af, field, parts)
+}
+
 /// The smallest width and height of a field's widget, in points: a smaller one is refused.
 pub const MIN_FIELD_SIDE: f64 = 4.0;
 
