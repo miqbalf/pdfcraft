@@ -15,6 +15,9 @@ use crate::schema::{RootName, Snapshot};
 /// Part of an Undo was skipped because another editor changed it since.
 pub const UNDO_SKIPPED_TEXT: &str = "Someone else changed part of this since, so that part wasn't undone.";
 
+/// What the Edit menu calls a step with no label of its own.
+pub const FALLBACK_LABEL: &str = "Live change";
+
 /// The most groups kept for Undo.
 const MAX_GROUPS: usize = 200;
 
@@ -103,10 +106,17 @@ impl UndoLog {
         if redo { !self.redo.is_empty() } else { !self.undo.is_empty() }
     }
 
+    /// The labels of every step Undo (or Redo) can take, the next one last.
+    #[must_use]
+    pub fn labels(&self, redo: bool) -> Vec<Label> {
+        let stack = if redo { &self.redo } else { &self.undo };
+        stack.iter().map(|g| g.label.clone().unwrap_or_else(|| Label::of(FALLBACK_LABEL))).collect()
+    }
+
     /// The label of the step Undo (or Redo) would take.
     #[must_use]
     pub fn next_label(&self, redo: bool) -> Option<Label> {
         let g = if redo { self.redo.last() } else { self.undo.last() }?;
-        Some(g.label.clone().unwrap_or_else(|| Label::of("Live change")))
+        Some(g.label.clone().unwrap_or_else(|| Label::of(FALLBACK_LABEL)))
     }
 }

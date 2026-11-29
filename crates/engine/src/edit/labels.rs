@@ -165,6 +165,10 @@ pub const EDIT_LABELS: &[&str] = &[
     "Flatten Fill & Sign",
     "Protect with password",
     "Remove security",
+    // Steps the live layer (pdfcraft-live) puts in the Edit menu: Restore of a deleted page,
+    // comment, field or bookmark, and a shared change with no wording of its own.
+    "Restore",
+    "Live change",
 ];
 
 /// The names of the batches built below L7, which an interface shows in the same places as

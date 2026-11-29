@@ -6,6 +6,8 @@
 //! [`PdfLive::take_notices`].
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_collab::Hub;
 pub use craft_live::{Access, LiveStatus, Peer};
@@ -47,23 +49,28 @@ impl fmt::Display for LiveFail {
 
 impl std::error::Error for LiveFail {}
 
-/// The engine's live undo hook: Undo and Redo go to the queue, mapped at the next flush. The
-/// labels are this person's next steps as of the last pump.
+/// The engine's live undo hook: Undo and Redo go to the queue, mapped at the next flush. It holds
+/// this person's steps as of the last pump, and moves a label from one stack to the other on each
+/// press, so several presses before the next pump take as many steps.
 struct UndoHook {
     queue: EditQueue<PdfEdit>,
-    undo: Option<Label>,
-    redo: Option<Label>,
+    undo: Vec<Label>,
+    redo: Vec<Label>,
+    /// Set on each press: the host reinstalls the hook from the mapping at the next pump.
+    pressed: Arc<AtomicBool>,
 }
 
 impl LiveUndoHook for UndoHook {
     fn step(&mut self, redo: bool) -> Option<Label> {
-        let label = if redo { self.redo.take() } else { self.undo.take() }?;
+        let label = if redo { self.redo.pop() } else { self.undo.pop() }?;
+        if redo { self.undo.push(label.clone()) } else { self.redo.push(label.clone()) }
         self.queue.push(if redo { PdfEdit::Redo } else { PdfEdit::Undo });
+        self.pressed.store(true, Ordering::Relaxed);
         Some(label)
     }
 
     fn next(&self, redo: bool) -> Option<&Label> {
-        if redo { self.redo.as_ref() } else { self.undo.as_ref() }
+        if redo { self.redo.last() } else { self.undo.last() }
     }
 }
 
@@ -71,8 +78,10 @@ impl LiveUndoHook for UndoHook {
 pub struct PdfLive<H: Hub> {
     core: LiveEditing<H, Pdf>,
     map: Mapping,
-    /// The labels the installed undo hook holds.
-    labels: (Option<Label>, Option<Label>),
+    /// The label stacks the installed undo hook started from.
+    labels: (Vec<Label>, Vec<Label>),
+    /// The installed hook took a press since.
+    pressed: Arc<AtomicBool>,
 }
 
 impl<H: Hub> PdfLive<H> {
@@ -90,7 +99,7 @@ impl<H: Hub> PdfLive<H> {
         }
         let mut map = Mapping::new(doc, uid, signed);
         map.order = seed.page_order();
-        let mut live = PdfLive { core, map, labels: (None, None) };
+        let mut live = PdfLive { core, map, labels: (Vec::new(), Vec::new()), pressed: Arc::new(AtomicBool::new(false)) };
         let queue = live.core.queue();
         session.set_edit_observer(
             doc,
@@ -108,16 +117,18 @@ impl<H: Hub> PdfLive<H> {
     }
 
     fn install_hook(&mut self, session: &mut Session) {
-        let labels = (self.map.undo.next_label(false), self.map.undo.next_label(true));
-        let hook = UndoHook { queue: self.core.queue(), undo: labels.0.clone(), redo: labels.1.clone() };
+        let labels = (self.map.undo.labels(false), self.map.undo.labels(true));
+        self.pressed = Arc::new(AtomicBool::new(false));
+        let hook = UndoHook { queue: self.core.queue(), undo: labels.0.clone(), redo: labels.1.clone(), pressed: self.pressed.clone() };
         session.set_live_undo_hook(self.map.doc, Some(Box::new(hook)));
         self.labels = labels;
     }
 
-    /// Reinstall the undo hook when the next steps changed (its `next` lends a label).
+    /// Reinstall the undo hook when the steps changed or it took a press (its `next` lends a
+    /// label, so it holds its own copy).
     fn refresh_hook(&mut self, session: &mut Session) {
-        let now = (self.map.undo.next_label(false), self.map.undo.next_label(true));
-        if now != self.labels || session.live_undo_next(self.map.doc, false) != now.0.as_ref() || session.live_undo_next(self.map.doc, true) != now.1.as_ref() {
+        let now = (self.map.undo.labels(false), self.map.undo.labels(true));
+        if self.pressed.load(Ordering::Relaxed) || now != self.labels || !session.has_live_undo_hook(self.map.doc) {
             self.install_hook(session);
         }
     }

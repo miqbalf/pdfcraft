@@ -450,3 +450,23 @@ fn damaged_updates_are_refused_without_a_panic() {
     }
     assert_eq!(ids(&replica.snapshot()), ids(&seed), "nothing a damaged update said was kept");
 }
+
+#[test]
+fn two_undos_before_the_next_pump_take_two_steps() {
+    let (relay, mut peers) = room(2, 1);
+    let title = |p: &Peer| p.live.shared().info.get("Title").and_then(|e| e.get("v")).cloned();
+    let original = title(&peers[0]);
+    assert!(peers[0].apply(Edit::SetInfo { key: "Title".into(), value: "One".into() }));
+    peers[0].pump();
+    assert!(peers[0].apply(Edit::SetInfo { key: "Title".into(), value: "Two".into() }));
+    settle(&mut peers, &relay);
+    let doc = peers[0].doc;
+    assert!(peers[0].session.undo(doc).is_ok(), "first undo");
+    assert!(peers[0].session.undo(doc).is_ok(), "second undo, before any pump");
+    settle(&mut peers, &relay);
+    assert_converged(&peers, "after two undos");
+    assert_eq!(title(&peers[1]), original, "both steps were undone");
+    assert!(peers[0].session.redo(doc).is_ok());
+    settle(&mut peers, &relay);
+    assert_eq!(title(&peers[1]), Some(serde_json::json!("One")), "redo takes one step back");
+}
