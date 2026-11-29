@@ -136,7 +136,7 @@ pub fn prepare(bytes: &[u8], header: &AuditHeader, signers: &[SignerSlot], date:
         return Err(EsignError::Validation("Two signers have the same position.".into()));
     }
     let (mut session, id) = match open(bytes, now)? {
-        Opened::Doc(session, id) => (session, id),
+        Opened::Doc(session, id) => (*session, id),
         Opened::NeedsPassword => return Err(EsignError::NeedsPassword),
     };
     let doc = session.get(id).ok_or_else(|| EsignError::NotPdf("This file is not a PDF that can be read.".into()))?;

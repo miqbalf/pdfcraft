@@ -1,0 +1,33 @@
+[package]
+name = "pdfcraft-live"
+description = "PdfCraft live co-editing: the yrs schema, seed, mapping, tombstones, undo and presence over craft-live (PL1 §1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# An in-memory relay so tests can join a real session with no server (dev use only).
+test-util = ["craft-live/test-util"]
+# The native socket hub, for the desktop app's live sessions (lane PF).
+native-hub = ["craft-collab/native-hub"]
+
+[dependencies]
+pdfcraft-cos = { workspace = true }
+pdfcraft-model = { workspace = true }
+pdfcraft-annot = { workspace = true }
+pdfcraft-forms = { workspace = true }
+pdfcraft-organize = { workspace = true }
+pdfcraft-engine = { workspace = true }
+# From miqbalf/collab-craft at the pin every Craft app shares, departing from AGENTS.md rule 10
+# (crates from storytold only) by owner decision, as DeckCraft does.
+craft-collab = { workspace = true }
+craft-live = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+craft-live = { workspace = true, features = ["test-util"] }

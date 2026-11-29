@@ -503,6 +503,12 @@ impl Session {
         self.clear_history(id);
     }
 
+    /// The object graph of document `id` as the session holds it now: what the live layer seeds
+    /// and compares against. `None` when it is not open or is read-only.
+    pub fn live_cos(&self, id: DocId) -> Option<&pdfcraft_cos::Document> {
+        self.get(id)?.editor.as_ref().map(|e| &e.cos)
+    }
+
     /// Whether document `id` has a live undo hook.
     pub fn has_live_undo_hook(&self, id: DocId) -> bool {
         self.live.undo_hooks.contains_key(&id)

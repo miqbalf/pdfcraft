@@ -1,0 +1,255 @@
+//! [`PdfLive`]: one PDF edited live, as a host (web, desktop, the worker) drives it.
+//!
+//! The host owns the engine [`Session`] and passes it to each call. Starting binds the engine's
+//! edit observer and live undo hook to the document; [`PdfLive::end`] unbinds them. Each frame
+//! the host calls [`PdfLive::pump`], draws the peers it returns and shows
+//! [`PdfLive::take_notices`].
+
+use std::fmt;
+
+use craft_collab::Hub;
+pub use craft_live::{Access, LiveStatus, Peer};
+use craft_live::{EditQueue, LiveEditing};
+use pdfcraft_engine::{DocId, Edit, Edited, Label, LiveUndoHook, Session};
+use serde_json::Value;
+
+pub use crate::app::EDIT_TOO_LARGE_TEXT;
+use crate::app::{Mapping, PdfApp};
+use crate::doc::PdfDoc;
+use crate::gate::{Gate, SIGNED_TEXT, gate};
+use crate::kind::{Local, Pdf, PdfEdit, PdfPos};
+use crate::presence::Presence;
+use crate::read::snapshot;
+use crate::schema::{MAX_SEED_BYTES, Snapshot};
+use crate::tomb::{Notice, Tomb};
+
+/// Why a live session did not start.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LiveFail {
+    /// The document is not open in the session, or is read-only there.
+    NotOpen,
+    /// The file's shared state is larger than [`MAX_SEED_BYTES`] (its size in bytes).
+    TooLarge(usize),
+    /// The shared document could not be made.
+    Replica(String),
+}
+
+impl fmt::Display for LiveFail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LiveFail::NotOpen => f.write_str("the document is not open for editing"),
+            LiveFail::TooLarge(n) => write!(f, "the document's shared state is too large to edit live ({n} bytes)"),
+            LiveFail::Replica(e) => write!(f, "the shared document could not be made: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LiveFail {}
+
+/// The engine's live undo hook: Undo and Redo go to the queue, mapped at the next flush. The
+/// labels are this person's next steps as of the last pump.
+struct UndoHook {
+    queue: EditQueue<PdfEdit>,
+    undo: Option<Label>,
+    redo: Option<Label>,
+}
+
+impl LiveUndoHook for UndoHook {
+    fn step(&mut self, redo: bool) -> Option<Label> {
+        let label = if redo { self.redo.take() } else { self.undo.take() }?;
+        self.queue.push(if redo { PdfEdit::Redo } else { PdfEdit::Undo });
+        Some(label)
+    }
+
+    fn next(&self, redo: bool) -> Option<&Label> {
+        if redo { self.redo.as_ref() } else { self.undo.as_ref() }
+    }
+}
+
+/// One PDF edited live.
+pub struct PdfLive<H: Hub> {
+    core: LiveEditing<H, Pdf>,
+    map: Mapping,
+    /// The labels the installed undo hook holds.
+    labels: (Option<Label>, Option<Label>),
+}
+
+impl<H: Hub> PdfLive<H> {
+    /// Start live editing of document `doc` of `session` on `hub` in `room`, as user `uid` with
+    /// the ticket's `access`. The replica is seeded from the document as opened (every peer
+    /// seeds the same pinned file). A signed file is read-only while live.
+    pub fn start(hub: H, room: &str, session: &mut Session, doc: DocId, uid: &str, access: Access) -> Result<PdfLive<H>, LiveFail> {
+        let signed = session.get(doc).ok_or(LiveFail::NotOpen)?.is_signed();
+        let seed = snapshot(session.live_cos(doc).ok_or(LiveFail::NotOpen)?);
+        let access = if signed { Access::Read } else { access };
+        let core = LiveEditing::start(hub, room, &seed, access).map_err(|e| LiveFail::Replica(e.to_string()))?;
+        let size = core.live().doc().state_bytes();
+        if size > MAX_SEED_BYTES {
+            return Err(LiveFail::TooLarge(size));
+        }
+        let mut map = Mapping::new(doc, uid, signed);
+        map.order = seed.page_order();
+        let mut live = PdfLive { core, map, labels: (None, None) };
+        let queue = live.core.queue();
+        session.set_edit_observer(
+            doc,
+            Some(Box::new(move |ed: &Edited<'_>| {
+                queue.push(PdfEdit::Edited(Box::new(Local { before: ed.before.clone(), after: ed.after.clone(), edit: ed.edit.clone(), scope: ed.scope })));
+            })),
+        );
+        live.install_hook(session);
+        // The engine is brought in line with the replica (ids as the room sees them).
+        let mut app = PdfApp { session, map: &mut live.map };
+        if let Err(e) = craft_live::LiveApp::resync(&mut app, live.core.live().doc()) {
+            log::warn!("pdfcraft-live: the first resync failed: {e}");
+        }
+        Ok(live)
+    }
+
+    fn install_hook(&mut self, session: &mut Session) {
+        let labels = (self.map.undo.next_label(false), self.map.undo.next_label(true));
+        let hook = UndoHook { queue: self.core.queue(), undo: labels.0.clone(), redo: labels.1.clone() };
+        session.set_live_undo_hook(self.map.doc, Some(Box::new(hook)));
+        self.labels = labels;
+    }
+
+    /// Reinstall the undo hook when the next steps changed (its `next` lends a label).
+    fn refresh_hook(&mut self, session: &mut Session) {
+        let now = (self.map.undo.next_label(false), self.map.undo.next_label(true));
+        if now != self.labels || session.live_undo_next(self.map.doc, false) != now.0.as_ref() || session.live_undo_next(self.map.doc, true) != now.1.as_ref() {
+            self.install_hook(session);
+        }
+    }
+
+    /// One frame: share local edits, take in the other editors' edits and carets. Returns who
+    /// else is here.
+    pub fn pump(&mut self, session: &mut Session) -> Vec<Peer<PdfPos>> {
+        self.queue_echo();
+        let peers = {
+            let mut app = PdfApp { session, map: &mut self.map };
+            self.core.pump(&mut app)
+        };
+        for p in &peers {
+            self.map.tombs.names.insert(craft_live::uid_of(&p.id).to_owned(), p.display.clone());
+        }
+        self.refresh_hook(session);
+        peers
+    }
+
+    /// Share the local edits made since the last call, now.
+    pub fn flush(&mut self, session: &mut Session) {
+        self.queue_echo();
+        {
+            let mut app = PdfApp { session, map: &mut self.map };
+            self.core.flush(&mut app);
+        }
+        self.refresh_hook(session);
+    }
+
+    fn queue_echo(&mut self) {
+        let echo = std::mem::take(&mut self.map.echo);
+        if !echo.is_empty() {
+            self.core.queue().push(PdfEdit::Echo(echo));
+        }
+    }
+
+    /// Whether `edit` may run while live; a refusal carries the reason to show on the greyed
+    /// command. Signed files refuse every edit.
+    #[must_use]
+    pub fn gate(&self, edit: &Edit) -> Gate {
+        if self.map.signed {
+            return Gate::Refused(SIGNED_TEXT.to_owned());
+        }
+        gate(edit)
+    }
+
+    /// Notices since the last call: the link's lines, then the mapping's (with Restore where
+    /// they are about a deleted item).
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        let mut out: Vec<Notice> = self.core.take_notices().into_iter().map(|text| Notice { text, restore: None }).collect();
+        out.append(&mut self.map.notices);
+        out
+    }
+
+    /// Bring back a deleted item (one undo step), shared at the next flush.
+    pub fn restore(&mut self, tomb: Tomb) {
+        self.core.queue().push(PdfEdit::Restore(tomb));
+    }
+
+    /// Delete pages by id, as tombstones (one undo step), shared at the next flush.
+    pub fn delete_pages(&mut self, ids: Vec<String>) {
+        self.core.queue().push(PdfEdit::DeletePages(ids));
+    }
+
+    /// Tell the others where this editor is (held to five a second).
+    pub fn send_presence(&mut self, presence: &Presence) {
+        self.core.send_presence(presence.to_payload());
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.map.undo.can(false)
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.map.undo.can(true)
+    }
+
+    #[must_use]
+    pub fn status(&self) -> &LiveStatus {
+        self.core.status()
+    }
+
+    /// Whether lock-free edits are taken now; [`PdfLive::not_editable`] says why not.
+    #[must_use]
+    pub fn editable(&self) -> bool {
+        !self.map.signed && self.core.editable()
+    }
+
+    #[must_use]
+    pub fn not_editable(&self) -> String {
+        if self.map.signed { SIGNED_TEXT.to_owned() } else { self.core.not_editable() }
+    }
+
+    /// The shared document.
+    #[must_use]
+    pub fn replica(&self) -> &PdfDoc {
+        self.core.live().doc()
+    }
+
+    /// The shared state as a [`Snapshot`].
+    #[must_use]
+    pub fn shared(&self) -> Snapshot {
+        self.replica().snapshot()
+    }
+
+    /// The `craft-live` session, for what this wrapper does not cover (saves, locks).
+    #[must_use]
+    pub fn core(&self) -> &LiveEditing<H, Pdf> {
+        &self.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut LiveEditing<H, Pdf> {
+        &mut self.core
+    }
+
+    /// The clock carets are limited by, in milliseconds (a browser host passes the page's).
+    pub fn set_clock(&mut self, clock: Box<dyn FnMut() -> f64 + Send>) {
+        self.core.set_clock(clock);
+    }
+
+    /// The peer's payload as a caret, for a host that reads presence itself.
+    #[must_use]
+    pub fn read_presence(payload: &Value) -> Option<Presence> {
+        Presence::from_payload(payload)
+    }
+
+    /// Leave: unbind the observer and the undo hook, and end the link with `reason`.
+    pub fn end(&mut self, session: &mut Session, reason: &str) {
+        session.set_edit_observer(self.map.doc, None);
+        session.set_live_undo_hook(self.map.doc, None);
+        self.core.end(reason);
+    }
+}

@@ -1,0 +1,43 @@
+//! PdfCraft live co-editing (layer 7, no egui): the core of PL1 §1.
+//!
+//! One yrs document per room holds the pinned base file's keyed state (pages, annotations, field
+//! values, form design, bookmarks and document information) and what peers changed since. Page
+//! content never goes in it: a page's content is `"base"` (as in the pinned file), `"blank"` (a
+//! page inserted live) or `{"dup": <page id>}` (a duplicate), and content packages arrive with
+//! lane PO.
+//!
+//! - [`schema`]: the roots and keys, [`schema()`], the size limits, id minting.
+//! - [`read`]: an object graph as a [`Snapshot`] (the seed, and both sides of a local edit).
+//! - [`land`]: a [`Snapshot`] into an object graph, with tombstones hidden (the remote side, the
+//!   resync and the worker's save).
+//! - [`doc`]: [`PdfDoc`], the `craft-collab` replica.
+//! - [`gate`]: what runs while live, and why the rest is greyed out.
+//! - [`undo`], [`tomb`], [`presence`]: per-user undo, Restore and its notices, carets.
+//! - [`PdfLive`]: the session a host (web, desktop) drives.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
+mod app;
+pub mod doc;
+pub mod gate;
+pub mod kind;
+pub mod land;
+mod local;
+pub mod outline;
+pub mod presence;
+pub mod read;
+pub mod schema;
+pub mod session;
+pub mod tomb;
+pub mod undo;
+
+pub use doc::{PdfChange, PdfDoc, Write};
+pub use gate::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, SIGNED_TEXT, gate};
+pub use kind::{Pdf, PdfCaret, PdfEdit, PdfPos};
+pub use land::{Landing, Refs, land, land_all};
+pub use presence::Presence;
+pub use read::{read_roots, snapshot};
+pub use schema::{Entry, MAX_SEED_BYTES, Root, RootName, Snapshot, UPDATE_BUDGET, WIRE_LIMIT, schema};
+pub use session::{Access, EDIT_TOO_LARGE_TEXT, LiveFail, LiveStatus, Peer, PdfLive};
+pub use tomb::{Notice, RESTORE_LABEL, Tomb};
+pub use undo::UNDO_SKIPPED_TEXT;

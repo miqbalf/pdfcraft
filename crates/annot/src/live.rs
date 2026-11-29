@@ -323,20 +323,47 @@ impl AnnotProps {
     }
 }
 
-/// The page id of `page`: its `/PCLiveId` when it has one, else `o<n>.<g>` (PL1 §1, the same
-/// rule as lane PG's page ids).
-pub fn page_id(doc: &Document, page: ObjRef) -> String {
-    let own = doc.get(page).as_dict().and_then(|d| d.get(b"PCLiveId").map(|o| doc.resolve(o))).and_then(|o| match &*o {
-        Object::String(s) => Some(s.to_text()),
-        Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
-        _ => None,
-    });
-    own.filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or_else(|| obj_id(page))
+/// The longest hex page id `/PCLiveId` may hold (lane PG's limit).
+const MAX_PAGE_HEX: usize = 16;
+
+/// The hex live id the page `page` holds in `/PCLiveId`, if it holds a valid one: 1 to
+/// [`MAX_PAGE_HEX`] lowercase hex digits, the only form lane PG writes or honours.
+fn stored_page_id(doc: &Document, page: ObjRef) -> Option<String> {
+    let v = doc.get(page).as_dict().and_then(|d| d.get(b"PCLiveId").map(|o| doc.resolve(o)))?;
+    let s = match &*v {
+        Object::String(s) => String::from_utf8(s.bytes.clone()).ok()?,
+        Object::Name(n) => String::from_utf8(n.clone()).ok()?,
+        _ => return None,
+    };
+    (!s.is_empty() && s.len() <= MAX_PAGE_HEX && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(s)
 }
 
-/// The page whose [`page_id`] is `id`.
+/// The pages in tree order with their ids, each hex id given to the first page that carries it.
+fn page_ids(doc: &Document) -> Vec<(ObjRef, String)> {
+    let mut claimed = std::collections::HashSet::new();
+    page_refs(doc)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let id = stored_page_id(doc, p).filter(|id| claimed.insert(id.clone())).unwrap_or_else(|| obj_id(p));
+            (p, id)
+        })
+        .collect()
+}
+
+/// The page id of `page`: its `/PCLiveId` when it holds a lowercase hex id that no earlier page
+/// in the tree claims, else `o<n>.<g>`. This is lane PG's rule (`pdfcraft_organize::page_id`),
+/// kept here as a copy because annot sits below organize; `pdfcraft-live` tests that the two agree.
+pub fn page_id(doc: &Document, page: ObjRef) -> String {
+    if let Some((_, id)) = page_ids(doc).into_iter().find(|(r, _)| *r == page) {
+        return id;
+    }
+    stored_page_id(doc, page).unwrap_or_else(|| obj_id(page))
+}
+
+/// The page in the tree whose [`page_id`] is `id`.
 pub fn page_by_id(doc: &Document, id: &str) -> Option<ObjRef> {
-    page_refs(doc).ok()?.into_iter().find(|p| page_id(doc, *p) == id)
+    page_ids(doc).into_iter().find(|(_, p)| p == id).map(|(r, _)| r)
 }
 
 fn live_of(doc: &Document, d: &Dict) -> Option<u64> {

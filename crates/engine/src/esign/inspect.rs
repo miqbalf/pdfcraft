@@ -78,7 +78,7 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// What opening a PDF for an e-sign step gave.
 pub(super) enum Opened {
-    Doc(Session, DocId),
+    Doc(Box<Session>, DocId),
     NeedsPassword,
 }
 
@@ -95,7 +95,7 @@ pub(super) fn session_at(now: i64) -> Session {
 pub(super) fn open(bytes: &[u8], now: i64) -> Result<Opened, EsignError> {
     let mut session = session_at(now);
     match session.open("document.pdf", None, Arc::new(bytes.to_vec()), None) {
-        Ok(id) => Ok(Opened::Doc(session, id)),
+        Ok(id) => Ok(Opened::Doc(Box::new(session), id)),
         Err(OpenError::NeedsPassword | OpenError::WrongPassword) => Ok(Opened::NeedsPassword),
         Err(OpenError::Invalid(_) | OpenError::Unsupported(_)) => Err(EsignError::NotPdf("This file is not a PDF that can be read.".into())),
     }

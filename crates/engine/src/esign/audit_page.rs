@@ -300,7 +300,7 @@ pub fn audit_document(trail: &Value) -> Result<Vec<u8>, EsignError> {
 
     let blank = session_at(now).create_blank(LETTER.0, LETTER.1, 1)?;
     let (mut session, id) = match open(&blank, now)? {
-        Opened::Doc(s, id) => (s, id),
+        Opened::Doc(s, id) => (*s, id),
         Opened::NeedsPassword => return Err(EsignError::NeedsPassword),
     };
     let line = |s: String| clean(&s, 4 * MAX_LINE);

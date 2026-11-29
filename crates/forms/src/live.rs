@@ -79,9 +79,9 @@ impl std::str::FromStr for FieldId {
     }
 }
 
-/// A live id written as hex: 1 to 16 hex digits.
+/// A live id written as hex: 1 to 16 lowercase hex digits (the one form every live id takes).
 fn live_hex(s: &str) -> Option<u64> {
-    (!s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(s, 16).ok()).flatten()
+    (!s.is_empty() && s.len() <= 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| u64::from_str_radix(s, 16).ok()).flatten()
 }
 
 impl Serialize for FieldId {
