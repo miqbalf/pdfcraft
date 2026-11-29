@@ -88,13 +88,18 @@ fn edited_package() -> Vec<u8> {
     pagepack::package(&doc, page).expect("packages")
 }
 
-/// A page's `content` for package `bytes`, inline or as a blob.
+/// A page's `content` for package `bytes`, inline or as a blob, in PO's own shape
+/// (`pdfcraft_live::Package::value`: `inline` is base64 text, stored as bytes in the replica).
 fn content_of(bytes: &[u8], inline: bool) -> Value {
-    let mut v = json!({ "rev": 1, "sha256": pagepack::sha256_hex(bytes), "size": bytes.len() });
-    if inline {
-        v["inline"] = Value::Array(bytes.iter().map(|b| Value::from(*b)).collect());
-    }
-    v
+    let inline = inline.then(|| bytes.to_vec());
+    pdfcraft_live::Package { rev: 1, sha256: pagepack::sha256_hex(bytes), size: bytes.len() as u64, inline }.value()
+}
+
+/// The text of page `index` (file order) as the renderer reads it.
+fn rendered_text(bytes: &[u8], index: usize) -> String {
+    let mut r = pdfcraft_render::PageRenderer::new(Arc::new(bytes.to_vec()), pdfcraft_render::RenderConfig::default());
+    let out = r.render(pdfcraft_render::RenderRequest { page: index, kind: pdfcraft_render::RequestKind::Text, ..Default::default() });
+    out.text.map(|t| t.plain_text()).unwrap_or_default()
 }
 
 /// `state` with page `page`'s content set to `content`, as a peer of space 77 would write it.
@@ -310,6 +315,57 @@ fn reorder_delete_and_content_edit_survive_a_save_and_reseed_to_the_same_ids() {
     let seeded = again.live.shared();
     assert_eq!(seeded.page_order(), want.page_order());
     assert_eq!(live_annots(&seeded), live_annots(&want));
+}
+
+/// Lane PD2: the entry comes from PO's queue itself (`PdfLive::run_content`), not a hand-built
+/// map. A duplicate made before the content edit names its source (`{dup: page}`), which PO
+/// defines as the source's base content; the worker's file must agree with the editor's.
+#[test]
+fn a_content_edit_from_the_ordered_queue_survives_a_save_and_a_reopen() {
+    let mut rig = Rig::new(base(2), Arc::default());
+    let order = rig.shared().page_order();
+    rig.edit(Edit::DuplicatePages { pages: vec![1], at: None });
+    let dup = rig.shared().page_order().into_iter().find(|id| !order.contains(id)).expect("the duplicate is shared");
+    rig.editor.live.run_content(Edit::EditTextLine { page: 1, line: 0, text: "Edited 2".into() }).expect("the content edit runs");
+    for _ in 0..10 {
+        rig.settle();
+        if !rig.editor.live.content_pending() {
+            break;
+        }
+    }
+    assert!(!rig.editor.live.content_pending(), "the content edit is shared");
+    rig.settle();
+
+    let shared = rig.shared();
+    let entry = &shared.pages[&order[1]];
+    let pdfcraft_live::PageContent::Package(p) = pdfcraft_live::PageContent::of(entry) else {
+        panic!("page 2 carries PO's package: {:?}", entry.get("content"));
+    };
+    assert!(p.inline.is_some() && p.rev == 1, "a small package travels inline at rev 1: {p:?}");
+    assert_eq!(shared.pages[&dup].get("content"), Some(&json!({ "dup": order[1] })), "the duplicate names page 2");
+
+    let bytes = rig.saved();
+    assert!(bytes.len() > rig.base.len() && bytes.starts_with(&rig.base), "an incremental save");
+    let file = reopened(&bytes);
+    assert_eq!(file.page_order(), shared.page_order(), "the page order survives, by id");
+    let at = |id: &String| file.page_order().iter().position(|x| x == id).expect("page in the file");
+    let edited = rendered_text(&bytes, at(&order[1]));
+    let copy = rendered_text(&bytes, at(&dup));
+    assert!(edited.contains("Edited 2"), "the content edit is in the file: {edited:?}");
+    assert!(rendered_text(&bytes, at(&order[0])).contains("Page 1"), "page 1 keeps its content");
+    assert!(copy.contains("Page 2") && !copy.contains("Edited"), "the duplicate keeps page 2's base content: {copy:?}");
+
+    // The editor shows the same pages.
+    let mine = rig.editor.session.save_bytes(rig.editor.doc).expect("the editor's file");
+    for (i, _) in shared.page_order().iter().enumerate() {
+        assert_eq!(rendered_text(&mine, i).trim(), rendered_text(&bytes, i).trim(), "page {} as the editor shows it", i + 1);
+    }
+
+    // A new room on the saved file seeds the same pages, with the edit in them.
+    let relay = MemRelay::new();
+    let again = Editor::join(&relay, ROOM, &bytes);
+    assert_eq!(again.live.shared().page_order(), shared.page_order());
+    assert!(rendered_text(&again.session.save_bytes(again.doc).expect("saves"), at(&order[1])).contains("Edited 2"));
 }
 
 #[test]

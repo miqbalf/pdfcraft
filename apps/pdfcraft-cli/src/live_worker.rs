@@ -32,10 +32,8 @@ use craft_collab::{Hub, Replica};
 use craft_live::{Access, LiveEditing, SERVICE_UID, uid_of};
 use craft_live_worker::{DocumentService, ENDED_KIND, LiveDocument, NOTICE_KIND, Secret};
 use pdfcraft_engine::{DocId, EditError, RemoteScope, Session};
-use pdfcraft_live::schema::{CONTENT, CONTENT_BASE, CONTENT_BLANK, CONTENT_DUP};
-use pdfcraft_live::{MAX_SEED_BYTES, Pdf, PdfDoc, PdfLive, Refs, Snapshot, land_all};
+use pdfcraft_live::{MAX_SEED_BYTES, PageContent, Pdf, PdfDoc, PdfLive, Refs, Snapshot, install_packages, land_all};
 use pdfcraft_organize::pagepack::{self, MAX_PACKAGE_BYTES};
-use pdfcraft_organize::{PageId, page_by_id};
 use serde_json::{Value, json};
 
 /// Save this long after the last edit (PL1 §3: a PDF save reads and lays over the whole file).
@@ -161,7 +159,8 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// A page content package as the replica names it: `{rev, sha256, size, inline?}` (lane PO).
+/// A page content package the worker needs: PO's `content` entry (`pdfcraft_live::Package`,
+/// read by `PageContent::of` exactly as the editors read it).
 #[derive(Clone, Debug, PartialEq)]
 struct Package {
     sha256: String,
@@ -170,33 +169,16 @@ struct Package {
     inline: Option<Arc<Vec<u8>>>,
 }
 
-fn is_sha(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// A package value; `None` when it is not one, or its inline bytes are not what it names.
-fn package_of(v: &Value) -> Option<Package> {
-    let m = v.as_object()?;
-    let sha256 = m.get("sha256")?.as_str().filter(|s| is_sha(s))?.to_owned();
-    let size = usize::try_from(m.get("size")?.as_u64()?).ok().filter(|n| *n <= MAX_PACKAGE_BYTES)?;
-    let inline = match m.get("inline") {
-        None | Some(Value::Null) => None,
-        // A yrs buffer reads as an array of byte values.
-        Some(Value::Array(a)) if a.len() == size => {
-            Some(a.iter().map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>()?)
-        }
-        Some(Value::String(s)) => {
-            use base64::Engine as _;
-            Some(base64::engine::general_purpose::STANDARD.decode(s).ok()?)
-        }
-        _ => return None,
-    };
-    if let Some(b) = &inline
-        && (b.len() != size || pagepack::sha256_hex(b) != sha256)
-    {
+/// The package page `entry` carries itself (a duplicate of a page names its source instead, and
+/// PO defines that as the source's base content). `None` when there is none, or its inline bytes
+/// are not what it names: the page then keeps its content, as `install_packages` would.
+fn package_of(entry: &pdfcraft_live::Entry) -> Option<Package> {
+    let PageContent::Package(p) = PageContent::of(entry) else { return None };
+    let size = usize::try_from(p.size).ok()?;
+    if p.inline.as_ref().is_some_and(|b| pagepack::sha256_hex(b) != p.sha256) {
         return None;
     }
-    Some(Package { sha256, size, inline: inline.map(Arc::new) })
+    Some(Package { sha256: p.sha256, size, inline: p.inline.map(Arc::new) })
 }
 
 /// The packages a worker holds, and when each missing one may be asked for again.
@@ -259,68 +241,24 @@ fn short(sha: &str) -> &str {
 
 // ---- the save plan ---------------------------------------------------------------------------
 
-/// What a save writes over the base: the shared state as `land_all` takes it (page content in
-/// its terms: `base`, `blank` or a duplicate of a base page), and the packages to install on
-/// pages after it, by page id.
+/// What a save writes over the base: the shared state as it is (`land_all` makes a page with a
+/// package blank and follows duplicates to their source's base, lane PO), and the package each
+/// page carries, by page id, installed after it with `install_packages`.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Plan {
     snap: Snapshot,
     installs: BTreeMap<String, String>,
 }
 
-/// Where a page's content comes from, once duplicates are followed.
-enum Source {
-    /// As in the base (the page itself is a base page).
-    Base,
-    Blank,
-    /// The base content of this page.
-    DupOf(String),
-    Package(Package),
-    /// Not readable: kept as it is.
-    Unreadable,
-}
-
-fn source_of(snap: &Snapshot, id: &str) -> Source {
-    let mut cur = id.to_owned();
-    for _ in 0..64 {
-        let Some(c) = snap.pages.get(&cur).and_then(|e| e.get(CONTENT)) else {
-            return if cur == id { Source::Base } else { Source::Unreadable };
-        };
-        match c {
-            Value::String(s) if s == CONTENT_BASE => return if cur == id { Source::Base } else { Source::DupOf(cur) },
-            Value::String(s) if s == CONTENT_BLANK => return Source::Blank,
-            Value::Object(m) if m.len() == 1 && m.contains_key(CONTENT_DUP) => match m.get(CONTENT_DUP).and_then(Value::as_str) {
-                Some(src) => cur = src.to_owned(),
-                None => return Source::Unreadable,
-            },
-            other => return package_of(other).map_or(Source::Unreadable, Source::Package),
-        }
-    }
-    Source::Unreadable
-}
-
-/// The plan for `snap`, and the packages it needs. A page with a package keeps `base` content
-/// when the base has it, and is made blank otherwise; the package goes on after the land. A
-/// duplicate of a page is resolved to what it copies, so `land_all` makes it from base content
-/// or blank.
-fn plan_of(snap: &Snapshot, base_pages: &BTreeSet<String>) -> (Plan, Vec<Package>) {
+/// The plan for `snap`, and the packages it needs (deleted pages' too, so a Restore has them).
+fn plan_of(snap: &Snapshot) -> (Plan, Vec<Package>) {
     let mut plan = Plan { snap: snap.clone(), installs: BTreeMap::new() };
     let mut needed: Vec<Package> = Vec::new();
-    for id in snap.pages.keys() {
-        let content = match source_of(snap, id) {
-            Source::Base | Source::Unreadable => continue,
-            Source::Blank => Value::from(CONTENT_BLANK),
-            Source::DupOf(src) => json!({ CONTENT_DUP: src }),
-            Source::Package(p) => {
-                plan.installs.insert(id.clone(), p.sha256.clone());
-                if !needed.iter().any(|n| n.sha256 == p.sha256) {
-                    needed.push(p);
-                }
-                Value::from(if base_pages.contains(id) { CONTENT_BASE } else { CONTENT_BLANK })
-            }
-        };
-        if let Some(e) = plan.snap.pages.get_mut(id) {
-            e.insert(CONTENT.to_owned(), content);
+    for (id, e) in &snap.pages {
+        let Some(p) = package_of(e) else { continue };
+        plan.installs.insert(id.clone(), p.sha256.clone());
+        if !needed.iter().any(|n| n.sha256 == p.sha256) {
+            needed.push(p);
         }
     }
     (plan, needed)
@@ -352,9 +290,8 @@ pub struct PdfWorkerDoc<H: Hub> {
     doc: DocId,
     /// The room id as the app and the blob store know it (no `doc:` prefix); never a ticket.
     room: String,
-    /// The pinned base, and its page ids.
+    /// The pinned base.
     base: Arc<Vec<u8>>,
-    base_pages: BTreeSet<String>,
     blobs: Mutex<Blobs>,
     view: View,
     /// The last file written, and the plan it was written from.
@@ -457,8 +394,7 @@ impl DocumentService for PdfService {
         };
         let live = PdfLive::start(hub, room, &mut session, doc, SERVICE_UID, Access::Edit).map_err(|e| e.to_string())?;
         let seed = Arc::new(live.shared());
-        let base_pages: BTreeSet<String> = seed.pages.keys().cloned().collect();
-        let (plan, _) = plan_of(&seed, &base_pages);
+        let (plan, _) = plan_of(&seed);
         let blobs = Blobs { fetch: self.blobs.clone(), held: HashMap::new(), retry: HashMap::new(), first_wait: self.retry_first };
         Ok(PdfWorkerDoc {
             live,
@@ -466,7 +402,6 @@ impl DocumentService for PdfService {
             doc,
             room: room.strip_prefix("doc:").unwrap_or(room).to_owned(),
             base: base.clone(),
-            base_pages,
             blobs: Mutex::new(blobs),
             view: View { key: (0, 0), latest: seed.clone(), ready: seed, waiting: false },
             last: Mutex::new(Saved { plan, bytes: base }),
@@ -503,7 +438,7 @@ impl<H: Hub> PdfWorkerDoc<H> {
             self.view.waiting = false;
             return;
         }
-        let (plan, needed) = plan_of(&self.view.latest, &self.base_pages);
+        let (plan, needed) = plan_of(&self.view.latest);
         let mut blobs = lock(&self.blobs);
         let missing = blobs.ensure(&self.room, &needed, false);
         if missing.is_empty() {
@@ -538,12 +473,14 @@ impl<H: Hub> PdfWorkerDoc<H> {
         if landing.skipped > 0 {
             log::info!("live-worker: doc:{}: {} shared entries did not land", self.room, landing.skipped);
         }
-        for (id, sha) in &plan.installs {
-            // A deleted page is not in the tree: its package waits with it.
-            let Some(page) = PageId::parse(id).and_then(|p| page_by_id(&doc, &p)) else { continue };
-            let Some(bytes) = blobs.held.get(sha) else { return Err(format!("page {id}'s content is not here")) };
-            if let Err(e) = pagepack::install(&mut doc, page, bytes) {
-                log::warn!("live-worker: doc:{}: page {id}'s content package was refused ({e}); the page keeps the content it had", self.room);
+        if let Some(id) = plan.installs.iter().find(|(_, sha)| !blobs.held.contains_key(*sha)).map(|(id, _)| id) {
+            return Err(format!("page {id}'s content is not here"));
+        }
+        // PO's install (a deleted page is not in the tree: its package waits with it). A package
+        // it refuses leaves that page with the content it had.
+        if let Err(failed) = install_packages(&mut doc, &plan.snap, &mut |sha| blobs.held.get(sha).map(|b| b.to_vec())) {
+            for f in failed {
+                log::warn!("live-worker: doc:{}: {f}; the page keeps the content it had", self.room);
             }
         }
         Ok(doc)
@@ -607,7 +544,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         }
         let snap = PdfDoc::from_state(state).map_err(|e| format!("the checkpoint does not read: {e}"))?.snapshot();
         let mut blobs = lock(&self.blobs);
-        let (mut plan, needed) = plan_of(&snap, &self.base_pages);
+        let (mut plan, needed) = plan_of(&snap);
         let missing = blobs.ensure(&self.room, &needed, true);
         if !missing.is_empty() {
             log::warn!(
@@ -615,7 +552,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
                 self.room,
                 missing.len()
             );
-            let (ready, needed) = plan_of(&self.view.ready, &self.base_pages);
+            let (ready, needed) = plan_of(&self.view.ready);
             if !blobs.ensure(&self.room, &needed, true).is_empty() {
                 return Err("page content could not be fetched".into());
             }
