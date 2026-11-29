@@ -100,7 +100,7 @@ pub fn set_transition(doc: &mut Document, pages: &[usize], spec: &TransitionSpec
 
 /// The `/Trans` dictionary for `t`: only the entries that differ from the defaults, and only the
 /// ones the style reads (table 164), so the file says no more than it means.
-fn trans_dict(t: &Transition) -> Dict {
+pub(crate) fn trans_dict(t: &Transition) -> Dict {
     let style = t.style.as_str();
     let mut d = Dict::new();
     d.set(b"Type".to_vec(), Object::name("Trans"));
