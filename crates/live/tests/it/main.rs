@@ -535,3 +535,5 @@ fn a_comment_with_more_text_than_live_carries_is_refused_not_cut() {
             .all(|a| a.get("contents").and_then(|c| c.as_str()).is_none_or(|c| c.len() <= pdfcraft_annot::live::MAX_TEXT_BYTES))
     );
 }
+
+mod content;

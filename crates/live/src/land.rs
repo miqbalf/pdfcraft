@@ -3,7 +3,10 @@
 //! Each step writes only what differs, so landing what the file already holds changes nothing.
 //! Tombstones (PL1 §1, "Conflicts with annotations on deleted pages"):
 //! - a deleted page leaves the page tree, and the annotations on it are taken off with it;
-//! - a link or bookmark to a deleted page is written with no destination;
+//! - a bookmark to a deleted page is written with no destination ([`crate::outline`]), and so is
+//!   a link annotation: `land_annots` checks the target's tombstone itself, so the link loses its
+//!   `/Dest` or `/A` even while the page is still in the tree (a land of the annotation alone, or
+//!   a page tree that did not land);
 //! - a form field that is deleted, or whose widgets are all on deleted pages, leaves the
 //!   AcroForm; its object stays, and Restore puts it back;
 //! - Restore (clearing `del`) brings each back with every change made meanwhile.
@@ -242,6 +245,13 @@ fn land_annots(doc: &mut Document, snap: &Snapshot, ids: &[String], live: &HashM
             out.skipped += 1;
             continue;
         };
+        // A link to a tombstoned page is written with no destination (ruling 4): an id no page
+        // carries, so the upsert drops `/Dest` and `/A`. Restore lands it again with its page.
+        if let Some(annot::LinkProps::Page { page: target, .. }) = &mut props.link
+            && snap.is_deleted(RootName::Pages, target)
+        {
+            target.clear();
+        }
         let existing = match known {
             Some(r) => Some(r),
             None if props.sub == "Widget" => match make_widget(doc, e, page, &props, refs) {
