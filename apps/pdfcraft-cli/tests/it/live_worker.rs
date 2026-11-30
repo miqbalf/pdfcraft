@@ -110,12 +110,14 @@ fn with_content(state: &[u8], page: &str, content: Value) -> Vec<u8> {
     d.state()
 }
 
-/// The decoded content of page `id` of `bytes`.
+/// The decoded content of page `id` of `bytes` (empty for a blank page, which has no `/Contents`).
 fn page_text(bytes: &[u8], id: &str) -> String {
     use pdfcraft_cos::Object;
     let doc = pdfcraft_cos::Document::open(Arc::new(bytes.to_vec())).expect("opens");
     let page = page_by_id(&doc, &PageId::parse(id).expect("id")).expect("the page is in the file");
-    let contents = doc.get(page).as_dict().and_then(|d| d.get(b"Contents").cloned()).expect("contents");
+    let Some(contents) = doc.get(page).as_dict().and_then(|d| d.get(b"Contents").cloned()) else {
+        return String::new();
+    };
     let refs = match contents {
         Object::Array(a) => a,
         other => vec![other],
@@ -476,7 +478,8 @@ fn a_new_page_waiting_for_its_blob_is_saved_blank() {
     let pkg = edited_package();
     let blobs = Arc::new(FakeBlobs::default());
     blobs.fail.store(usize::MAX / 2, Ordering::SeqCst);
-    let mut rig = Rig::new(base(1), blobs);
+    blobs.put(&pkg);
+    let mut rig = Rig::new(base(1), blobs.clone());
     let state = rig.checkpoint();
     let mut d = PdfDoc::from_state(&state).expect("state");
     d.set_client(77).expect("space");
@@ -488,7 +491,15 @@ fn a_new_page_waiting_for_its_blob_is_saved_blank() {
     let bytes = rig.save(&d.state());
     let file = reopened(&bytes);
     assert_eq!(file.page_order().last(), Some(&id), "the new page is made");
-    assert!(!page_text(&bytes, &id).contains("Edited"), "blank until its package is here");
+    assert!(page_text(&bytes, &id).trim().is_empty(), "blank until its package is here");
+    let first = rig.shared().page_order()[0].clone();
+    assert!(page_text(&bytes, &first).contains("Page 1"), "the other page is as it was");
+
+    // The store answers: the next save fills the page, still as an incremental update.
+    blobs.fail.store(0, Ordering::SeqCst);
+    let filled = rig.save(&d.state());
+    assert!(filled.len() > bytes.len() && filled.starts_with(&bytes), "an incremental save");
+    assert!(page_text(&filled, &id).contains("Edited 1"), "the page lands once its package is here");
 }
 
 // ---- refusals ------------------------------------------------------------------------------------
