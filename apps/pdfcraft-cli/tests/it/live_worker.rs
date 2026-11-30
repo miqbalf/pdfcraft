@@ -857,6 +857,18 @@ async fn the_worker_loop_writes_other_changes_while_a_page_waits_for_its_blob() 
     assert!(page_text(&first, &page).contains("Page 1"), "the waiting page keeps its saved content");
     let told = texts(&alice.live.take_notices());
     assert!(told.contains(&service::waiting_text(&[1])), "the editors are told page 1 waits: {told:?}");
+    // The write is announced partial: alice's comment is in the file, but the room's sequence
+    // past the last complete save is not claimed saved (bob's page is not in the file).
+    for _ in 0..3 {
+        step(&mut room, &mut alice, &clock).await;
+    }
+    let first_etag = alice.live.core().saved().map(|(_, e)| e.to_owned());
+    assert!(alice.live.core().saved_partial(), "the save is announced partial");
+    assert!(!alice.live.core().edits_saved(), "alice's edits are not claimed saved past the last complete save");
+    for _ in 0..20 {
+        step(&mut room, &mut alice, &clock).await;
+    }
+    assert!(alice.live.core().saved_partial(), "nothing re-announces past the partial save while the page waits");
 
     blobs.fail.store(0, Ordering::SeqCst);
     run(&mut room, &mut alice, &clock, &nc, |s| s.puts.last().is_some_and(|b| page_text(b, &first_page_id(b)).contains("Edited 1"))).await;
@@ -864,6 +876,12 @@ async fn the_worker_loop_writes_other_changes_while_a_page_waits_for_its_blob() 
     assert!(last.starts_with(&first), "still incremental");
     assert!(page_text(&last, &page).contains("Edited 1"), "the page lands at the next save");
     assert!(texts(&alice.live.take_notices()).contains(&service::arrived_text(&[1])));
+    for _ in 0..3 {
+        step(&mut room, &mut alice, &clock).await;
+    }
+    assert!(!alice.live.core().saved_partial(), "the save with the page is complete");
+    assert_ne!(alice.live.core().saved().map(|(_, e)| e.to_owned()), first_etag);
+    assert!(alice.live.core().edits_saved(), "alice's edits are saved");
 }
 
 /// The id of the first page of `bytes`.

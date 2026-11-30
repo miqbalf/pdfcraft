@@ -22,12 +22,15 @@
 //!   time, and that page keeps the content it had in the file as last written (blank for a page
 //!   the file never had) until the package is here; the save after that writes it. The editors
 //!   get a notice naming the page that waits, and another when it arrived. A failed fetch is
-//!   tried again with backoff. (craft-live-worker at the pinned rev announces `saved` at the
-//!   checkpoint's sequence; the notice is what says that one page is not in the file yet.)
+//!   tried again with backoff. Such a save reports itself partial
+//!   ([`LiveDocument::last_save_complete`]): the room announces `saved` with the file's new ETag
+//!   at the last complete save's sequence, so the editors' edits after it read unsaved until the
+//!   page lands.
 //!
 //! Tickets, tokens and secrets are never logged.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -362,6 +365,8 @@ pub struct PdfWorkerDoc<H: Hub> {
     view: View,
     /// The last file written, and the plan it was written from.
     last: Mutex<Saved>,
+    /// The last save wrote every page's content (none was held back).
+    complete: AtomicBool,
 }
 
 /// What the room is seen as holding: the newest shared state read, and that state with each page
@@ -476,6 +481,7 @@ impl DocumentService for PdfService {
             blobs: Mutex::new(blobs),
             view: View { key: (0, 0), latest: seed.clone(), shown: seed, missing: Vec::new(), told: BTreeSet::new() },
             last: Mutex::new(Saved { plan, bytes: base }),
+            complete: AtomicBool::new(true),
         })
     }
 
@@ -653,6 +659,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         let mut blobs = lock(&self.blobs);
         let (mut plan, needed) = plan_of(&snap);
         let missing = blobs.ensure(&self.room, &needed, true);
+        self.complete.store(missing.is_empty(), Ordering::SeqCst);
         if !missing.is_empty() {
             let waiting = pages_missing(&plan.installs, &missing);
             log::warn!(
@@ -677,5 +684,10 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         log::info!("live-worker: doc:{}: PDF written, state {} bytes, file {} bytes", self.room, state.len(), bytes.len());
         *last = Saved { plan, bytes: bytes.clone() };
         Ok(bytes.to_vec())
+    }
+
+    /// False when the last save held a page back for its missing package.
+    fn last_save_complete(&self) -> bool {
+        self.complete.load(Ordering::SeqCst)
     }
 }
