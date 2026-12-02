@@ -40,6 +40,10 @@ allow-git = [
     # craft-share and craft-web-host (the Nextcloud host contract) live on the owner's fork until
     # merged upstream; pinned by immutable rev.
     "https://github.com/miqbalf/craft-libs",
+    # craft-collab, craft-live and craft-live-worker (PDF live co-editing, PL1) live on the owner's
+    # collab-craft fork until merged upstream (an owner decision, see Cargo.toml); pinned by
+    # immutable rev, as the git-sources CI job already allows.
+    "https://github.com/miqbalf/collab-craft",
     "https://github.com/storytold/winprint.rs",
     # The reviewed egui 0.37 and winit 0.30.13 fork revisions (immutable pins in Cargo.toml).
     "https://github.com/storytold/egui",
@@ -70,6 +74,14 @@ ignore = [
     # craft-pkcs7, craft-mime, craft-update) depend on it, so a successor is chosen in
     # craft-contrib's standards/house-rules-rust.md first. Revisit when that names one (#7647).
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; required by the Rust house rules and craft-libs (#7647)" },
+    # backoff and instant (through backoff) and smallstr are unmaintained (no vulnerability, no
+    # release to move to). They reach the tree only through PDF live co-editing (craft-collab from
+    # miqbalf/collab-craft): backoff/instant through rust_socketio (craft-collab's opt-in
+    # native-hub transport to the live relay), smallstr through yrs (the CRDT). Revisit when
+    # craft-collab moves off rust_socketio or yrs drops smallstr.
+    { id = "RUSTSEC-2025-0012", reason = "backoff unmaintained; live relay transport via craft-collab -> rust_socketio" },
+    { id = "RUSTSEC-2024-0384", reason = "instant unmaintained; via backoff -> rust_socketio (craft-collab live relay transport)" },
+    { id = "RUSTSEC-2026-0215", reason = "smallstr unmaintained; via yrs, the CRDT of craft-collab (live co-editing)" },
 ]
 
 # egui's default UI fonts (Ubuntu-Light, Hack, emoji-icon-font): font licences on the AGENTS.md
