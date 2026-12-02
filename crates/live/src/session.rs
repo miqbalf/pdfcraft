@@ -238,7 +238,7 @@ impl<H: Hub> PdfLive<H> {
     /// deleted.
     #[must_use]
     pub fn page_deleted(&self, id: &str) -> Option<Notice> {
-        let snap = self.shared();
+        let snap = self.replica()?.view();
         if !snap.is_deleted(crate::schema::RootName::Pages, id) {
             return None;
         }
@@ -312,10 +312,18 @@ impl<H: Hub> PdfLive<H> {
         self.core.live().doc()
     }
 
-    /// The shared state as a [`Snapshot`] (empty while there is no shared document).
+    /// The shared state as a [`Snapshot`] (empty while there is no shared document). A copy: a
+    /// host that reads it every frame wants [`PdfLive::page_order`] or [`PdfDoc::view`].
     #[must_use]
     pub fn shared(&self) -> Snapshot {
         self.replica().map(PdfDoc::snapshot).unwrap_or_default()
+    }
+
+    /// The live page ids of the shared document in page order (empty while there is none),
+    /// with no copy of the rest of it.
+    #[must_use]
+    pub fn page_order(&self) -> Vec<String> {
+        self.replica().map(|r| r.view().page_order()).unwrap_or_default()
     }
 
     /// The `craft-live` session, for what this wrapper does not cover (saves, locks).

@@ -52,6 +52,12 @@ pub struct PdfDoc {
     y: YReplica,
     roots: [MapRef; 6],
     seen: Arc<Mutex<Vec<PdfChange>>>,
+    /// The whole document as plain values, kept in step with every change: each change re-reads
+    /// only the entries it touched (FX3: a whole read per remote batch, and one per frame in
+    /// the content step, was most of a remote apply once a room held hundreds of comments).
+    view: Arc<Snapshot>,
+    /// Whole-document reads since this replica was made (the view's first read), for tests.
+    whole_reads: usize,
 }
 
 fn roots_of(doc: &Doc) -> [MapRef; 6] {
@@ -163,21 +169,46 @@ impl PdfDoc {
         }
         // Undo is the mapping's own log; the manager tracks nothing this crate writes.
         let y = YReplica::assemble(doc, client, |_, _| {});
-        PdfDoc { y, roots, seen }
+        let mut d = PdfDoc { y, roots, seen, view: Arc::new(Snapshot::default()), whole_reads: 0 };
+        d.view = Arc::new(d.read_whole());
+        d
     }
 
+    /// The changes since the last call; the view is brought in line with them first.
     fn settle(&mut self) -> Vec<PdfChange> {
         let seen: BTreeSet<PdfChange> = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner)).into_iter().collect();
+        if !seen.is_empty() {
+            let txn = self.y.doc().transact();
+            let view = Arc::make_mut(&mut self.view);
+            for c in &seen {
+                let entry = match self.roots[RootName::ALL.iter().position(|r| *r == c.root).unwrap_or(0)].get(&txn, &c.id) {
+                    Some(Out::YMap(m)) => Some(read_entry(&txn, &m)),
+                    _ => None,
+                };
+                let root = view.root_mut(c.root);
+                match entry {
+                    Some(e) => {
+                        root.insert(c.id.clone(), e);
+                    }
+                    None => {
+                        root.remove(&c.id);
+                    }
+                }
+            }
+        }
         seen.into_iter().collect()
     }
 
-    fn map(&self, root: RootName) -> &MapRef {
-        &self.roots[RootName::ALL.iter().position(|r| *r == root).unwrap_or(0)]
+    /// Every entry read from the yrs document again (what the view is kept equal to).
+    fn read_whole(&mut self) -> Snapshot {
+        self.whole_reads += 1;
+        self.read_fresh()
     }
 
-    /// The whole document as plain values.
+    /// The whole document read from the yrs document, not from the view: what
+    /// [`PdfDoc::snapshot`] must always equal (tests check it).
     #[must_use]
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn read_fresh(&self) -> Snapshot {
         let txn = self.y.doc().transact();
         let mut s = Snapshot::default();
         for r in RootName::ALL {
@@ -193,6 +224,37 @@ impl PdfDoc {
             *s.root_mut(r) = root;
         }
         s
+    }
+
+    /// How many times this replica read the whole yrs document: once when made, then never
+    /// (changes re-read only their entries).
+    #[must_use]
+    pub fn whole_reads(&self) -> usize {
+        self.whole_reads
+    }
+
+    fn map(&self, root: RootName) -> &MapRef {
+        &self.roots[RootName::ALL.iter().position(|r| *r == root).unwrap_or(0)]
+    }
+
+    /// The whole document as plain values (a copy of [`PdfDoc::view`]).
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        (*self.view).clone()
+    }
+
+    /// The whole document as plain values, as kept in step with each change: no read of the
+    /// yrs document and no copy.
+    #[must_use]
+    pub fn view(&self) -> &Snapshot {
+        &self.view
+    }
+
+    /// [`PdfDoc::view`] as a handle that outlives a borrow of the replica. Drop it before the
+    /// replica changes again, or that change copies the whole view.
+    #[must_use]
+    pub fn view_handle(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.view)
     }
 
     /// One entry.

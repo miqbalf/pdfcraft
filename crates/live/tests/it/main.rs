@@ -536,6 +536,61 @@ fn a_comment_with_more_text_than_live_carries_is_refused_not_cut() {
     );
 }
 
+/// FX3: once the room is settled, a frame with nothing new, a local comment, a remote comment and
+/// a remote page move read no whole replica: each change re-reads only the entries it touched.
+#[test]
+fn frames_and_edits_never_read_the_whole_replica() {
+    let (relay, mut peers) = room(3, 3);
+    let reads = |p: &Peer| p.live.replica().expect("a replica").whole_reads();
+    let before: Vec<usize> = peers.iter().map(reads).collect();
+    for _ in 0..10 {
+        for p in peers.iter_mut() {
+            p.pump();
+        }
+    }
+    assert!(peers[0].apply(note(1, 30.0, "fx3 local")));
+    assert!(peers[2].apply(Edit::MovePages { pages: vec![0], to: 2 }));
+    settle(&mut peers, &relay);
+    for (i, p) in peers.iter().enumerate() {
+        let notes = p.engine().annots.values().filter(|e| e.get("contents").and_then(|c| c.as_str()) == Some("fx3 local")).count();
+        assert_eq!(notes, 1, "peer {i} shows the comment");
+    }
+    assert_converged(&peers, "after a comment and a move");
+    let after: Vec<usize> = peers.iter().map(reads).collect();
+    assert_eq!(after, before, "whole-replica reads");
+}
+
+/// FX3: the replica's kept view equals a fresh read of the yrs document after every step of
+/// random edits by several editors (local writes, remote updates, undo, restore, deletes).
+#[test]
+fn the_kept_view_equals_a_fresh_read_after_every_step() {
+    for (n, seed) in [(3, 5u64), (4, 99)] {
+        let (relay, mut peers) = room(n, 3);
+        let mut rng = Lcg(seed);
+        for step in 0..60 {
+            let who = rng.next(n);
+            random_op(&mut peers[who], &mut rng, step);
+            if rng.next(5) == 0 {
+                peers[who].undo();
+            }
+            for _ in 0..rng.next(3) {
+                let k = rng.next(n);
+                peers[k].pump();
+            }
+            for (i, p) in peers.iter().enumerate() {
+                let r = p.live.replica().expect("a replica");
+                assert!(r.snapshot() == r.read_fresh(), "{n} editors, step {step}: peer {i}'s view is not the replica");
+            }
+        }
+        settle(&mut peers, &relay);
+        for (i, p) in peers.iter().enumerate() {
+            let r = p.live.replica().expect("a replica");
+            assert!(r.snapshot() == r.read_fresh(), "{n} editors, settled: peer {i}'s view is not the replica");
+        }
+        assert_converged(&peers, &format!("{n} editors"));
+    }
+}
+
 mod content;
 
 mod forms;

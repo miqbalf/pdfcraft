@@ -174,7 +174,8 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
         let peers = self.live.pump(&mut app.session);
         let mut changed = peers.len() != self.peers.len() || peers.iter().zip(&self.peers).any(|(a, b)| a.id != b.id || a.caret != b.caret);
         self.peers = peers;
-        self.ids = self.live.shared().page_order();
+        // The order alone, every frame: no copy of the shared document (FX3).
+        self.ids = self.live.page_order();
         for n in self.live.take_notices() {
             let restore = n.restore.map(|t| {
                 let token = self.next_token;
@@ -274,12 +275,13 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
     }
 
     fn peers(&self) -> Vec<LivePeer> {
-        let annots = self.peers.iter().any(|p| p.caret.as_ref().is_some_and(|c| c.annot.is_some())).then(|| self.live.shared().annots);
+        let wanted = self.peers.iter().any(|p| p.caret.as_ref().is_some_and(|c| c.annot.is_some()));
+        let annots = if wanted { self.live.replica().map(|r| &r.view().annots) } else { None };
         self.peers
             .iter()
             .map(|p| {
                 let caret = p.caret.as_ref();
-                let annot_rect = caret.and_then(|c| c.annot.as_ref()).and_then(|id| annots.as_ref()?.get(id)).and_then(|e| {
+                let annot_rect = caret.and_then(|c| c.annot.as_ref()).and_then(|id| annots?.get(id)).and_then(|e| {
                     let r = e.get("rect")?.as_array()?;
                     let v: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
                     <[f64; 4]>::try_from(v).ok()

@@ -220,8 +220,7 @@ impl PdfApp<'_> {
             Gate::Ordered => return Err(LocalError::Refused(crate::content::ORDERED_TEXT.to_owned())),
             _ => {}
         }
-        let snap = replica.snapshot();
-        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &self.map.mints };
+        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: replica.view(), minted: &self.map.mints };
         let p = plan(&mut ctx, l).map_err(LocalError::Refused)?;
         let mints = p.mints;
         // Only a write to the pages root can change the page order (FX2: a second full snapshot
@@ -234,7 +233,7 @@ impl PdfApp<'_> {
         }
         self.map.mints.extend(mints);
         if pages {
-            self.map.order = replica.snapshot().page_order();
+            self.map.order = replica.view().page_order();
         }
         Ok(())
     }
@@ -246,7 +245,7 @@ impl PdfApp<'_> {
             self.map.content_history.push((redo, g));
             return Ok(());
         }
-        let ran = run(&replica.snapshot(), &g);
+        let ran = run(replica.view(), &g);
         if ran.skipped > 0 {
             self.map.notices.push(Notice { text: UNDO_SKIPPED_TEXT.to_owned(), restore: None });
         }
@@ -257,7 +256,7 @@ impl PdfApp<'_> {
     }
 
     fn restore(&mut self, replica: &mut PdfDoc, t: &Tomb, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
-        let pairs = restore_writes(&replica.snapshot(), t);
+        let pairs = restore_writes(replica.view(), t);
         let (writes, undo): (Vec<Write>, Vec<KeyWrite>) = pairs.into_iter().unzip();
         self.write_group(
             replica,
@@ -271,7 +270,7 @@ impl PdfApp<'_> {
     }
 
     fn delete_pages(&mut self, replica: &mut PdfDoc, ids: &[String], updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
-        let snap = replica.snapshot();
+        let snap = replica.view();
         let live: Vec<&String> = ids.iter().filter(|id| snap.pages.contains_key(*id) && !snap.is_deleted(RootName::Pages, id)).collect();
         if live.len() >= snap.page_order().len() {
             return Err(LocalError::Refused("A document must keep at least one page.".to_owned()));
@@ -290,7 +289,7 @@ impl PdfApp<'_> {
     }
 
     fn echo(&mut self, replica: &mut PdfDoc, rects: &[(String, [f64; 4])], updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
-        let snap = replica.snapshot();
+        let snap = replica.view();
         let mut writes = Vec::new();
         for (id, rect) in rects {
             if self.map.echoed.insert(id.clone(), *rect) == Some(*rect) {
@@ -398,16 +397,15 @@ impl LiveApp<Pdf> for PdfApp<'_> {
     }
 
     fn apply(&mut self, replica: &PdfDoc, changes: &[PdfChange]) -> Result<(), String> {
-        let snap = replica.snapshot();
+        let snap = replica.view();
         let only: BTreeSet<(RootName, String)> = changes.iter().map(|c| (c.root, c.id.clone())).collect();
-        let told = self.map.tombs.deletes(&snap, &only, &self.map.uid);
+        let told = self.map.tombs.deletes(snap, &only, &self.map.uid);
         self.map.notices.extend(told);
-        self.land(&snap, Some(&only))
+        self.land(snap, Some(&only))
     }
 
     fn resync(&mut self, replica: &PdfDoc) -> Result<(), String> {
-        let snap = replica.snapshot();
-        self.land(&snap, None)
+        self.land(replica.view(), None)
     }
 
     fn reset(&mut self, space: u32) {

@@ -408,7 +408,7 @@ impl<H: Hub> PdfLive<H> {
 
     /// The page number (1-based, in this window's order) of page `id`, for notices.
     fn page_no(&self, id: &str) -> usize {
-        let snap = self.shared();
+        let Some(snap) = self.replica().map(PdfDoc::view) else { return 0 };
         snap.all_pages_in_order().iter().position(|p| p == id).map_or(0, |i| i + 1)
     }
 
@@ -1005,8 +1005,8 @@ impl<H: Hub> PdfLive<H> {
     }
 
     fn pages_wanting(&self, sha: &str) -> Vec<String> {
-        self.shared()
-            .pages
+        let Some(snap) = self.replica().map(PdfDoc::view) else { return Vec::new() };
+        snap.pages
             .iter()
             .filter(|(_, e)| matches!(PageContent::of(e), PageContent::Package(p) if p.sha256 == sha))
             .map(|(id, _)| id.clone())
@@ -1068,7 +1068,8 @@ impl<H: Hub> PdfLive<H> {
 
     /// Bring this engine's page content in line with the replica's packages.
     fn reconcile(&mut self, session: &mut Session, now: f64) {
-        let Some(snap) = self.replica().map(PdfDoc::snapshot) else { return };
+        // The kept view, not a whole read: this runs every frame (FX3).
+        let Some(snap) = self.replica().map(PdfDoc::view_handle) else { return };
         let me = self.map.uid.clone();
         let mut loading = BTreeSet::new();
         for (id, e) in &snap.pages {
