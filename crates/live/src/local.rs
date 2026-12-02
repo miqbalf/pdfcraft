@@ -23,7 +23,7 @@ use crate::app::EDIT_TOO_LARGE_TEXT;
 use crate::doc::Write;
 use crate::gate::CONTENT_IN_PO_TEXT;
 use crate::kind::Local;
-use crate::read::read_roots;
+use crate::read::read_changed;
 use crate::schema::{
     CALC, CONTENT, CONTENT_BLANK, CONTENT_DUP, DEL, DEL_BY, DEST, Entry, FIELD, PAGE, PARENT, POS, RootName, Snapshot, TAB, VALUE, has_tombs,
     is_live_id, is_order_key, live_id,
@@ -277,8 +277,7 @@ impl Out<'_> {
 /// The writes for one local edit. `Err` is a refusal, with the line for the person.
 pub(crate) fn plan(ctx: &mut Ctx<'_>, local: &Local) -> Result<Plan, String> {
     let roots = roots_for(local.scope);
-    let b = read_roots(&local.before, &roots);
-    let a = read_roots(&local.after, &roots);
+    let (b, a) = read_changed(&local.before, &local.after, &roots);
     // An annotation the edit made or changed that live editing can't carry (too large, or not
     // well formed) would stay in this engine only: refused, and put back.
     if a.unread.iter().any(|id| !b.unread.contains(id)) {

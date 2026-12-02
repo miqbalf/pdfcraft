@@ -4,7 +4,9 @@
 //! are seeded over the current order (`live_order::seed_keys`); a local edit turns order changes
 //! into moves ([`crate::local`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use pdfcraft_annot::live::{self as annot, AnnotId};
 use pdfcraft_cos::{Document, ObjRef, Object};
@@ -60,6 +62,82 @@ pub fn read_roots(doc: &Document, roots: &[RootName]) -> Snapshot {
         s.info = read_info(doc);
     }
     s
+}
+
+/// Both sides of a local edit, `roots` of each, for the diff ([`crate::local`]). The annotations
+/// root holds, on both sides, only the annotations the edit may have changed: those on a page
+/// whose annotation list (or id) changed, and those whose object, or an object it refers to
+/// directly, changed. Every other annotation reads the same on both sides, so the diff of these
+/// roots is the diff of the whole ones (FX3: reading every annotation twice per local comment
+/// was most of a local apply once a room held hundreds).
+#[must_use]
+pub fn read_changed(before: &Document, after: &Document, roots: &[RootName]) -> (Snapshot, Snapshot) {
+    if !roots.contains(&RootName::Annots) {
+        return (read_roots(before, roots), read_roots(after, roots));
+    }
+    let others: Vec<RootName> = roots.iter().copied().filter(|r| *r != RootName::Annots).collect();
+    let (mut b, mut a) = (read_roots(before, &others), read_roots(after, &others));
+    let (pb, pa) = (page_refs(before), page_refs(after));
+    let (cb, ca) = changed_annots(before, after, &pb, &pa);
+    (b.annots, b.unread) = read_annots_only(before, &pb, Some(&cb));
+    (a.annots, a.unread) = read_annots_only(after, &pa, Some(&ca));
+    (b, a)
+}
+
+/// Whether object `r` differs between the two graphs.
+fn obj_changed(before: &Document, after: &Document, r: ObjRef) -> bool {
+    let (x, y) = (before.get(r), after.get(r));
+    !(Arc::ptr_eq(&x, &y) || *x == *y)
+}
+
+/// Whether the annotation `entry` (in `after`'s page list) changed: its object, or an object
+/// its dictionary refers to directly (its pop-up, say).
+fn annot_changed(before: &Document, after: &Document, entry: &Object) -> bool {
+    let Some(r) = entry.as_ref() else { return false };
+    if obj_changed(before, after, r) {
+        return true;
+    }
+    let obj = after.get(r);
+    obj.as_dict().is_some_and(|d| d.iter().any(|(_, v)| v.as_ref().is_some_and(|x| obj_changed(before, after, x))))
+}
+
+/// The (page, index) entries of each side the edit may have changed ([`read_changed`]).
+type Spots = HashSet<(ObjRef, usize)>;
+
+fn changed_annots(before: &Document, after: &Document, pb: &[(ObjRef, String)], pa: &[(ObjRef, String)]) -> (Spots, Spots) {
+    let id_b: HashMap<ObjRef, &String> = pb.iter().map(|(r, id)| (*r, id)).collect();
+    let id_a: HashMap<ObjRef, &String> = pa.iter().map(|(r, id)| (*r, id)).collect();
+    let (mut cb, mut ca) = (Spots::new(), Spots::new());
+    for (page, id) in pa {
+        let list_a = annots_of(after, *page);
+        let list_b = if id_b.contains_key(page) { annots_of(before, *page) } else { Vec::new() };
+        if id_b.get(page) != Some(&id) || list_a != list_b {
+            cb.extend((0..list_b.len()).map(|i| (*page, i)));
+            ca.extend((0..list_a.len()).map(|i| (*page, i)));
+            continue;
+        }
+        for (i, e) in list_a.iter().enumerate() {
+            if annot_changed(before, after, e) {
+                cb.insert((*page, i));
+                ca.insert((*page, i));
+            }
+        }
+    }
+    for (page, _) in pb.iter().filter(|(p, _)| !id_a.contains_key(p)) {
+        cb.extend((0..annots_of(before, *page).len()).map(|i| (*page, i)));
+    }
+    (cb, ca)
+}
+
+thread_local! {
+    static PROPS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many annotations' props this thread has read so far, for tests.
+#[doc(hidden)]
+#[must_use]
+pub fn annot_props_read() -> usize {
+    PROPS_READ.with(Cell::get)
 }
 
 fn one(key: &str, v: Value) -> Entry {
@@ -225,6 +303,12 @@ pub(crate) fn widget_fields(doc: &Document) -> HashMap<ObjRef, String> {
 }
 
 fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> (Root, Vec<String>) {
+    read_annots_only(doc, pages, None)
+}
+
+/// [`read_annots`], reading props only at `only` (all when `None`). Every annotation still takes
+/// its id, so a copied `/NM` is told apart as in a whole read.
+fn read_annots_only(doc: &Document, pages: &[(ObjRef, String)], only: Option<&Spots>) -> (Root, Vec<String>) {
     let widgets = widget_fields(doc);
     let mut out = Root::new();
     let mut unread = Vec::new();
@@ -236,6 +320,16 @@ fn read_annots(doc: &Document, pages: &[(ObjRef, String)]) -> (Root, Vec<String>
             if doc.resolve(entry).as_dict().and_then(|d| d.name(b"Subtype")) == Some(&b"Popup"[..]) {
                 continue;
             }
+            if only.is_some_and(|o| !o.contains(&(*page, i))) {
+                // Unchanged by the edit: only its id is taken, as a whole read would.
+                if !seen.insert(id.to_string())
+                    && let Some(r) = entry.as_ref()
+                {
+                    seen.insert(AnnotId::Obj(r).to_string());
+                }
+                continue;
+            }
+            PROPS_READ.with(|n| n.set(n.get() + 1));
             // Text past what live editing carries would be dropped from the props without a word:
             // the annotation is not shared at all instead (a local edit that makes one is refused).
             if too_long_text(doc, entry) {

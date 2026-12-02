@@ -591,6 +591,96 @@ fn the_kept_view_equals_a_fresh_read_after_every_step() {
     }
 }
 
+/// FX3: a local comment reads the props of the annotations it may have changed, not of every
+/// annotation in the file (twice).
+#[test]
+fn a_local_comment_reads_only_the_annotations_it_may_have_changed() {
+    let (relay, mut peers) = room(2, 3);
+    for k in 0..30 {
+        assert!(peers[0].apply(note(k % 3, 20.0 + k as f64, &format!("n{k}"))));
+        peers[0].pump();
+    }
+    settle(&mut peers, &relay);
+    let p = &mut peers[0];
+    assert!(p.apply(note(1, 33.0, "one more")));
+    let before = pdfcraft_live::read::annot_props_read();
+    p.live.flush(&mut p.session);
+    let read = pdfcraft_live::read::annot_props_read() - before;
+    // Page 2 holds 11 comments now; a whole read of both sides would be 62.
+    assert!(read <= 2 * 12, "{read} annotations read for one new comment");
+    settle(&mut peers, &relay);
+    assert_converged(&peers, "after the comment");
+    let shared = peers[1].live.shared();
+    assert!(shared.annots.values().any(|e| e.get("contents").and_then(|c| c.as_str()) == Some("one more")));
+}
+
+/// FX3: for every random local edit, the annotations [`pdfcraft_live::read::read_changed`] reads
+/// hold every change a whole read of both sides shows, with the same values.
+#[test]
+fn read_changed_agrees_with_whole_reads_for_random_edits() {
+    use std::sync::Mutex;
+    let roots = [RootName::Annots, RootName::Pages];
+    for seed in [3u64, 17, 29] {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let doc = s.open("r.pdf", None, Arc::new(fixture(3)), None).expect("opens");
+        let seen: Arc<Mutex<Vec<(pdfcraft_cos::Document, pdfcraft_cos::Document)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        s.set_edit_observer(doc, Some(Box::new(move |ed: &pdfcraft_engine::Edited<'_>| {
+            sink.lock().expect("sink").push((ed.before.clone(), ed.after.clone()));
+        })));
+        let mut rng = Lcg(seed);
+        for step in 0..80 {
+            let cos = s.live_cos(doc).expect("open").clone();
+            let pages = pdfcraft_model::pages(&cos).len();
+            let page = rng.next(pages);
+            let notes = |cos: &pdfcraft_cos::Document, page: usize| -> Vec<usize> {
+                let r = pdfcraft_model::pages(cos)[page].obj;
+                let list = cos.get(r).as_dict().and_then(|d| d.get(b"Annots").cloned()).map(|a| cos.resolve(&a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, a)| cos.resolve(a).as_dict().and_then(|d| d.name(b"Subtype")).is_some_and(|t| t != b"Widget" && t != b"Popup"))
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            let on = notes(&cos, page);
+            let edit = match rng.next(9) {
+                0 | 1 | 2 => note(page, 10.0 + rng.next(150) as f64, &format!("s{step}")),
+                3 if !on.is_empty() => Edit::MoveAnnotation { page, index: on[rng.next(on.len())], dx: 2.0, dy: 1.0 },
+                4 if !on.is_empty() => Edit::DeleteAnnotation { page, index: on[rng.next(on.len())] },
+                5 if !on.is_empty() => Edit::ReplyToAnnotation { page, index: on[rng.next(on.len())], text: format!("r{step}"), author: "Bo".into() },
+                6 if pages > 1 => Edit::MovePages { pages: vec![page], to: rng.next(pages) },
+                7 if pages < 6 => Edit::DuplicatePages { pages: vec![page], at: None },
+                _ => Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text(format!("v{step}")) },
+            };
+            let _ = s.apply(doc, edit);
+        }
+        let pairs = std::mem::take(&mut *seen.lock().expect("sink"));
+        assert!(pairs.len() > 40, "{} edits observed", pairs.len());
+        for (k, (before, after)) in pairs.iter().enumerate() {
+            let (wb, wa) = (pdfcraft_live::read_roots(before, &roots), pdfcraft_live::read_roots(after, &roots));
+            let (cb, ca) = pdfcraft_live::read::read_changed(before, after, &roots);
+            assert_eq!(cb.pages, wb.pages, "seed {seed} edit {k}: pages before");
+            assert_eq!(ca.pages, wa.pages, "seed {seed} edit {k}: pages after");
+            for (id, e) in &cb.annots {
+                assert_eq!(wb.annots.get(id), Some(e), "seed {seed} edit {k}: {id} before");
+            }
+            for (id, e) in &ca.annots {
+                assert_eq!(wa.annots.get(id), Some(e), "seed {seed} edit {k}: {id} after");
+            }
+            let ids: BTreeSet<&String> = wb.annots.keys().chain(wa.annots.keys()).collect();
+            for id in ids {
+                if wb.annots.get(id) != wa.annots.get(id) {
+                    assert_eq!(cb.annots.get(id), wb.annots.get(id), "seed {seed} edit {k}: changed {id} missing before");
+                    assert_eq!(ca.annots.get(id), wa.annots.get(id), "seed {seed} edit {k}: changed {id} missing after");
+                }
+            }
+            for id in wa.unread.iter().filter(|id| !wb.unread.contains(id)) {
+                assert!(ca.unread.contains(id), "seed {seed} edit {k}: new unread {id}");
+            }
+        }
+    }
+}
+
 mod content;
 
 mod forms;
