@@ -653,7 +653,7 @@ fn read_changed_agrees_with_whole_reads_for_random_edits() {
             };
             let on = notes(&cos, page);
             let edit = match rng.next(9) {
-                0 | 1 | 2 => note(page, 10.0 + rng.next(150) as f64, &format!("s{step}")),
+                0..=2 => note(page, 10.0 + rng.next(150) as f64, &format!("s{step}")),
                 3 if !on.is_empty() => Edit::MoveAnnotation { page, index: on[rng.next(on.len())], dx: 2.0, dy: 1.0 },
                 4 if !on.is_empty() => Edit::DeleteAnnotation { page, index: on[rng.next(on.len())] },
                 5 if !on.is_empty() => Edit::ReplyToAnnotation { page, index: on[rng.next(on.len())], text: format!("r{step}"), author: "Bo".into() },
