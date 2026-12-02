@@ -198,6 +198,25 @@ impl<H: Hub> LiveLink for Linked<H> {
         self.ids.iter().enumerate().filter_map(|(i, id)| self.live.page_busy(id).map(|why| (i, why))).collect()
     }
 
+    fn page_id(&self, page: usize) -> Option<String> {
+        self.ids.get(page).cloned()
+    }
+
+    fn page_index(&self, id: &str) -> Option<usize> {
+        self.ids.iter().position(|p| p == id)
+    }
+
+    fn page_deleted(&mut self, id: &str) -> Option<LiveNotice> {
+        let n = self.live.page_deleted(id)?;
+        let restore = n.restore.map(|t| {
+            let token = self.next_token;
+            self.next_token += 1;
+            self.tombs.insert(token, t);
+            token
+        });
+        Some(LiveNotice { text: n.text, restore })
+    }
+
     fn loading_pages(&self) -> Vec<usize> {
         let loading = self.live.loading_pages();
         self.ids.iter().enumerate().filter(|(_, id)| loading.contains(id)).map(|(i, _)| i).collect()

@@ -55,6 +55,11 @@ pub struct Focus {
     /// Whether the text box had the keyboard at the end of the editor's last frame
     /// ([`crate::edit_text_ui::lost_focus_once`]).
     pub(crate) had_focus: bool,
+    /// The draft as the editor last took it from the field (text, choices): what is shown
+    /// without typing. The draft commits only when it differs from this, so a field left
+    /// without typing never writes back a value another editor changed meanwhile (PX F2).
+    /// `None`: not known, every difference from the value commits.
+    pub(crate) base: Option<(String, Vec<String>)>,
 }
 
 /// A drop-down's open list: the first item shown, the item the keys or the pointer are on, and
@@ -371,7 +376,25 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
         calendar_text: None,
         list: ChoiceList::default(),
         had_focus: false,
+        base: Some((draft_text(f), f.value.clone())),
     }
+}
+
+/// Whether the person typed (or picked) in the field's editor since it last took the field's
+/// value.
+pub(crate) fn typed(focus: &Focus) -> bool {
+    focus.base.as_ref().is_none_or(|(text, picked)| *text != focus.text || *picked != focus.picked)
+}
+
+/// Another editor's value for the focused field landed: an untouched draft shows it (and will
+/// not write the old one back on leaving); typing stays the person's to commit (PX F2).
+pub(crate) fn follow_remote(focus: &mut Focus, f: &FormField) {
+    if typed(focus) {
+        return;
+    }
+    focus.text = draft_text(f);
+    focus.picked = f.value.clone();
+    focus.base = Some((focus.text.clone(), focus.picked.clone()));
 }
 
 /// After a script changed the field being edited from `before` to `after`, each given as its
@@ -382,6 +405,7 @@ pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after:
     if focus.picked.as_slice() == before.1 && focus.text == before.0 {
         focus.text = after.0;
         focus.picked = after.1.to_vec();
+        focus.base = Some((focus.text.clone(), focus.picked.clone()));
     }
 }
 
@@ -667,6 +691,10 @@ pub(crate) fn page_input(
 
 /// The edit the focused field's draft makes, if it differs from the field's value.
 pub(crate) fn draft_edit(focus: &Focus, form: &[FormField]) -> Option<Edit> {
+    // Left without typing: the field keeps whatever value it holds now, another editor's too.
+    if !typed(focus) {
+        return None;
+    }
     let f = focused_field(focus, form)?;
     if f.read_only() || f.widgets.get(focus.widget).is_some_and(|widget| widget.read_only) {
         return None;
@@ -1697,6 +1725,7 @@ mod tests {
             calendar_text: None,
             list: ChoiceList::default(),
             had_focus: false,
+            base: None,
         }
     }
 

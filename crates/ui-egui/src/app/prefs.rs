@@ -133,7 +133,8 @@ impl PdfCraftApp {
             "date_format": self.session.date_format(),
             // Null follows the interface language.
             "date_language": self.session.date_language(),
-            "author": self.comment_prefs.author,
+            // A session's own author (the live ticket's user) is not the person's setting.
+            "author": self.saved_author.as_ref().unwrap_or(&self.comment_prefs.author),
             // Per-tool comment defaults (colours, opacity, widths), so Make Current
             // Properties Default survives a restart (#340).
             "comment_styles": self

@@ -151,7 +151,13 @@ pub(super) fn pages(
             if resp.drag_stopped() {
                 dropped = true;
             }
-            let info = crate::i18n::fmt(tl!("Page {label}"), &[("label", &p.label)]);
+            let badge = view.live.badge(i);
+            let mut info = crate::i18n::fmt(tl!("Page {label}"), &[("label", &p.label)]);
+            // Live: the painted "Bob is editing" badge is in the thumbnail's name too, so it is
+            // not told by sight alone (PX).
+            if let Some(badge) = &badge {
+                info = format!("{info}, {badge}");
+            }
             let picked = view.selected.contains(&i);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, picked, info.clone()));
             // The current page keeps its heavier border; picked pages share its fill.
@@ -167,7 +173,7 @@ pub(super) fn pages(
                 ui.painter().image(tex.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
             // Live: whoever is editing this page, on its thumbnail.
-            if let Some(badge) = view.live.badge(i) {
+            if let Some(badge) = badge {
                 let galley = ui.painter().layout(badge, theme::medium(11.0), t.accent_text, pr.width() - 8.0);
                 let back = Rect::from_min_size(pr.left_bottom() - vec2(0.0, galley.size().y + 4.0), vec2(pr.width(), galley.size().y + 4.0));
                 ui.painter().rect_filled(back, CornerRadius::ZERO, t.accent_soft);

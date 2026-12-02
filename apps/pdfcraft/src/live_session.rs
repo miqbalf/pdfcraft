@@ -108,6 +108,10 @@ pub fn open(app: &mut PdfCraftApp, session: &str, files: &mut Vec<String>) {
         return;
     }
     let Some(doc) = app.active.and_then(|i| app.views.get(i)).map(|v| v.id) else { return };
+    // Comments are by the Nextcloud user the ticket names, as on the web (PX).
+    if let Some(author) = file.author() {
+        app.set_session_author(&author);
+    }
     match start(app, session, &file, &relay, doc) {
         Ok(live) => app.live_link = Some(Box::new(live)),
         Err(why) => {
@@ -294,6 +298,25 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
 
     fn busy_pages(&self) -> Vec<(usize, String)> {
         self.ids.iter().enumerate().filter_map(|(i, id)| self.live.page_busy(id).map(|why| (i, why))).collect()
+    }
+
+    fn page_id(&self, page: usize) -> Option<String> {
+        self.ids.get(page).cloned()
+    }
+
+    fn page_index(&self, id: &str) -> Option<usize> {
+        self.ids.iter().position(|p| p == id)
+    }
+
+    fn page_deleted(&mut self, id: &str) -> Option<LiveNotice> {
+        let n = self.live.page_deleted(id)?;
+        let restore = n.restore.map(|t| {
+            let token = self.next_token;
+            self.next_token += 1;
+            self.tombs.insert(token, t);
+            token
+        });
+        Some(LiveNotice { text: n.text, restore })
     }
 
     fn loading_pages(&self) -> Vec<usize> {
