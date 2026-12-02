@@ -150,23 +150,65 @@ impl TimestampAuthority for DevTsa {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc;
     use std::thread;
 
-    /// A one-shot HTTP server on loopback that reads the request and answers with `reply`
-    /// after `delay`. Its URL.
-    fn fake(reply: Vec<u8>, delay: Duration) -> String {
+    /// How long the fake waits on a silent client before giving up on it.
+    const FAKE_READ: Duration = Duration::from_secs(5);
+
+    /// The whole request on `s`: the head up to its blank line, then `Content-Length` bytes of
+    /// body. A client may send head and body in separate writes, so one `read` is not enough.
+    fn read_request(s: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                _ => return request,
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        while request.len() < head_end + length {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        request
+    }
+
+    /// A one-shot HTTP server on loopback that reads the whole request and answers with `reply`
+    /// after `delay`. Its URL, and the request it got.
+    ///
+    /// It ends the connection gracefully: it shuts its sending side and drains the client before
+    /// it closes. Closing a socket with bytes still unread makes Windows reset the connection,
+    /// and the reset throws away a reply the client has not read yet ("no answer").
+    fn fake_seen(reply: Vec<u8>, delay: Duration) -> (String, mpsc::Receiver<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
         let port = listener.local_addr().expect("addr").port();
+        let (seen, request) = mpsc::channel();
         thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                let _ = s.set_read_timeout(Some(FAKE_READ));
+                let _ = seen.send(read_request(&mut s));
                 thread::sleep(delay);
                 let _ = s.write_all(&reply);
+                let _ = s.shutdown(Shutdown::Write);
+                let mut sink = [0u8; 1024];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
             }
         });
-        format!("http://127.0.0.1:{port}/tsr")
+        (format!("http://127.0.0.1:{port}/tsr"), request)
+    }
+
+    /// [`fake_seen`], for a test that does not look at the request.
+    fn fake(reply: Vec<u8>, delay: Duration) -> String {
+        fake_seen(reply, delay).0
     }
 
     fn reply(status: &str, body: &[u8]) -> Vec<u8> {
@@ -179,8 +221,14 @@ mod tests {
 
     #[test]
     fn a_200_reply_within_the_cap_is_passed_on() {
-        let url = fake(reply("200 OK", b"token"), Duration::ZERO);
+        let (url, request) = fake_seen(reply("200 OK", b"token"), Duration::ZERO);
         assert_eq!(HttpTsa::new(&url, TIMEOUT).timestamp(b"q").expect("answers"), b"token");
+        // The authority got a timestamp query: the right type and exactly the request body.
+        let request = request.recv_timeout(FAKE_READ).expect("the authority saw a request");
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(request.starts_with("post /tsr "), "{request}");
+        assert!(request.contains("\r\ncontent-type: application/timestamp-query\r\n"), "{request}");
+        assert!(request.ends_with("\r\n\r\nq"), "{request}");
     }
 
     #[test]
