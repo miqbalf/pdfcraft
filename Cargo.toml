@@ -101,10 +101,10 @@ pdfcraft-live = { path = "crates/live", version = "0.21.0" }
 # Craft apps pin, departing from AGENTS.md rule 10 (git dependencies from storytold only) by owner
 # decision until collab-craft is merged upstream. No hub features by default, so it builds for
 # wasm32; `pdfcraft-live/native-hub` turns the socket hub on for the desktop app.
-craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "5ba60dd8cc319977b5f906c9161d12613385b64a", version = "=0.1.0" }
-craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "5ba60dd8cc319977b5f906c9161d12613385b64a", version = "=0.1.0" }
+craft-collab = { git = "https://github.com/miqbalf/collab-craft", rev = "7d26fcdae6a821dc01990d5c0907233f6d840820", version = "=0.1.0" }
+craft-live = { git = "https://github.com/miqbalf/collab-craft", rev = "7d26fcdae6a821dc01990d5c0907233f6d840820", version = "=0.1.0" }
 # The document service of live co-editing (`pdfcraft-cli live-worker`), at the same rev.
-craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "5ba60dd8cc319977b5f906c9161d12613385b64a", version = "=0.1.0" }
+craft-live-worker = { git = "https://github.com/miqbalf/collab-craft", rev = "7d26fcdae6a821dc01990d5c0907233f6d840820", version = "=0.1.0" }
 pdfcraft-platform = { path = "crates/platform", version = "0.21.0" }
 pdfcraft-ui-egui = { path = "crates/ui-egui", version = "0.21.0" }
 pdfcraft-automation = { path = "crates/automation", version = "0.21.0", default-features = false }
