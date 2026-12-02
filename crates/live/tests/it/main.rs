@@ -625,9 +625,12 @@ fn read_changed_agrees_with_whole_reads_for_random_edits() {
         let doc = s.open("r.pdf", None, Arc::new(fixture(3)), None).expect("opens");
         let seen: Arc<Mutex<Vec<(pdfcraft_cos::Document, pdfcraft_cos::Document)>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        s.set_edit_observer(doc, Some(Box::new(move |ed: &pdfcraft_engine::Edited<'_>| {
-            sink.lock().expect("sink").push((ed.before.clone(), ed.after.clone()));
-        })));
+        s.set_edit_observer(
+            doc,
+            Some(Box::new(move |ed: &pdfcraft_engine::Edited<'_>| {
+                sink.lock().expect("sink").push((ed.before.clone(), ed.after.clone()));
+            })),
+        );
         let mut rng = Lcg(seed);
         for step in 0..80 {
             let cos = s.live_cos(doc).expect("open").clone();
@@ -635,7 +638,13 @@ fn read_changed_agrees_with_whole_reads_for_random_edits() {
             let page = rng.next(pages);
             let notes = |cos: &pdfcraft_cos::Document, page: usize| -> Vec<usize> {
                 let r = pdfcraft_model::pages(cos)[page].obj;
-                let list = cos.get(r).as_dict().and_then(|d| d.get(b"Annots").cloned()).map(|a| cos.resolve(&a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+                let list = cos
+                    .get(r)
+                    .as_dict()
+                    .and_then(|d| d.get(b"Annots").cloned())
+                    .map(|a| cos.resolve(&a))
+                    .and_then(|a| a.as_array().cloned())
+                    .unwrap_or_default();
                 list.iter()
                     .enumerate()
                     .filter(|(_, a)| cos.resolve(a).as_dict().and_then(|d| d.name(b"Subtype")).is_some_and(|t| t != b"Widget" && t != b"Popup"))
