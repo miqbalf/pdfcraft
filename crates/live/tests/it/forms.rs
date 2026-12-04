@@ -92,3 +92,43 @@ fn joining_a_room_with_no_edit_leaves_the_document_clean() {
         assert!(!p.session.get(p.doc).expect("open").dirty, "a form with a calculation: nothing recalculated on join");
     }
 }
+
+/// The resend hole (collab-craft 12300bd, the hotfix/resend-hole release). Alice fills the name
+/// field three times, each value following the one before. The relay refuses the first for now,
+/// orders the second alone, and refuses the third for now. The retry sends the first and third
+/// again: merged into one update, they had a hole where the second sits, and every other peer
+/// held the second (it waits on the first) and the merge (it waits on the second) for good.
+/// Sent apart, every peer, and one that joins later, shows the third value.
+#[test]
+fn a_retry_across_a_hole_in_own_clocks_reaches_every_peer() {
+    let relay = MemRelay::new();
+    let bytes = Arc::new(fixture(1));
+    let mut peers: Vec<Peer> = ["alice", "bob", "carol"].iter().map(|u| Peer::join(&relay, u, &bytes)).collect();
+    settle(&mut peers, &relay);
+    for (k, value) in ["one", "two", "three"].into_iter().enumerate() {
+        if k != 1 {
+            relay.refuse_next_submits(1);
+        }
+        assert!(peers[0].apply(fill("name", value)));
+        peers[0].pump();
+    }
+    let name = |p: &Peer| text(&values(p.session.live_cos(p.doc).expect("open")), "name");
+    // A refused submit goes again on wall time (collab-craft `RETRY_FIRST`, 250 ms).
+    for _ in 0..40 {
+        settle(&mut peers, &relay);
+        if peers.iter().all(|p| name(p) == "three") && peers[0].live.core().live().unconfirmed_edits() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(peers[0].live.core().live().unconfirmed_edits(), 0, "alice still owes edits");
+    let shared = peers[0].live.shared();
+    for (i, p) in peers.iter().enumerate() {
+        assert_eq!(name(p), "three", "peer {i} is behind");
+        assert_eq!(p.live.shared(), shared, "peer {i} holds another shared state");
+    }
+    peers.push(Peer::join(&relay, "dave", &bytes));
+    settle(&mut peers, &relay);
+    assert_eq!(name(&peers[3]), "three", "a later joiner is behind");
+    assert_eq!(peers[3].live.shared(), shared);
+}
