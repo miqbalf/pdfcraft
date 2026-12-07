@@ -100,15 +100,18 @@ pub const FRAME: usize = 1024 * 1024;
 /// What one update may fill on the wire: the frame less a margin.
 pub const WIRE_LIMIT: usize = FRAME - FRAME / 16;
 
-/// The relay's schema string for this build: `pdfcraft/2_<build>` (version 2 adds the `doc` root,
-/// so no `pdfcraft/1` build, which would not follow a base swap, joins a room that may hold one). `<build>` is the compile-time
+/// The relay's schema string for this build: `pdfcraft/1_<build>`. The family stays `pdfcraft/1`
+/// although the `doc` root is new (lane P1): the relay admits every build of a family, so older
+/// editors and workers keep editing in a room with newer ones. Steps need the same full string in
+/// every editor, so they wait while an older build is in the room; a step that changes pages
+/// also writes those pages as content packages, which an older build installs. `<build>` is the compile-time
 /// `PDFCRAFT_LIVE_BUILD` (ASCII letters and digits, at most 40), else the crate version, so a room
 /// never mixes builds.
 #[must_use]
 pub fn schema() -> String {
     let build: String = option_env!("PDFCRAFT_LIVE_BUILD").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(40).collect();
     let build = if build.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { build };
-    format!("pdfcraft/2_{build}")
+    format!("pdfcraft/1_{build}")
 }
 
 /// A live id: `(space << 32) | n` in lowercase hex.

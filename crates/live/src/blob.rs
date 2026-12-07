@@ -220,6 +220,12 @@ impl MemBlobs {
     pub fn contains(&self, sha256: &str) -> bool {
         self.with(|s| s.blobs.contains_key(sha256))
     }
+
+    /// Whether any stored blob holds `needle` (tests: a secret must never reach the store).
+    #[must_use]
+    pub fn any_contains(&self, needle: &[u8]) -> bool {
+        self.with(|s| s.blobs.values().any(|b| !needle.is_empty() && b.windows(needle.len()).any(|w| w == needle)))
+    }
 }
 
 impl BlobClient for MemBlobClient {

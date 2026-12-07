@@ -147,7 +147,7 @@ fn one(key: &str, v: Value) -> Entry {
 }
 
 /// Each page of the tree with its id, in tree order.
-pub(crate) fn page_refs(doc: &Document) -> Vec<(ObjRef, String)> {
+pub fn page_refs(doc: &Document) -> Vec<(ObjRef, String)> {
     let refs: Vec<ObjRef> = pdfcraft_model::pages(doc).into_iter().map(|p| p.obj).collect();
     match pdfcraft_organize::read_pages(doc) {
         Ok(states) if states.len() == refs.len() => refs.into_iter().zip(states).map(|(r, s)| (r, s.id.as_str().to_owned())).collect(),

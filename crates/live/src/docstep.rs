@@ -40,7 +40,7 @@ use crate::doc::{PdfDoc, Write};
 use crate::gate::{SIGNED_TEXT, is_final, kind, purges};
 use crate::kind::Local;
 use crate::local::{Ctx, plan};
-use crate::schema::{BASE, CONTENT, CONTENT_BASE, CONTENTS, DEL, PURGED, RootName, Snapshot, VALUE, deleted};
+use crate::schema::{BASE, CONTENT, CONTENTS, DEL, PURGED, RootName, Snapshot, VALUE};
 use crate::session::PdfLive;
 use crate::tomb::Notice;
 use crate::undo::{Group, KeyWrite, run};
@@ -226,10 +226,12 @@ struct Prepared {
     before: Option<Document>,
     /// An Undo or Redo of a step: (redo, the group taken, its inverse).
     history: Option<(bool, Group, Group)>,
+    /// Page content packages too large to go inline, to upload first (sha256, bytes).
+    packages: Vec<(String, Arc<Vec<u8>>)>,
 }
 
 enum Work {
-    Edit(Edit),
+    Edit(Box<Edit>),
     History(bool, Group),
 }
 
@@ -239,7 +241,8 @@ struct Pending {
     granted: bool,
     waiting_for: Option<String>,
     prepared: Option<Prepared>,
-    uploading: bool,
+    /// Blobs still going up before the step is sent (sha256).
+    uploading: Vec<String>,
 }
 
 /// The whole-document step state of one window.
@@ -366,7 +369,7 @@ impl<H: Hub> PdfLive<H> {
         };
         self.core.step_request(kind, true);
         self.steps.pending =
-            Some(Pending { work: Some(Work::Edit(edit)), kind, granted: false, waiting_for: None, prepared: None, uploading: false });
+            Some(Pending { work: Some(Work::Edit(Box::new(edit))), kind, granted: false, waiting_for: None, prepared: None, uploading: Vec::new() });
         Ok(())
     }
 
@@ -395,8 +398,14 @@ impl<H: Hub> PdfLive<H> {
             } else {
                 let kind = kind::DOCUMENT;
                 self.core.step_request(kind, true);
-                self.steps.pending =
-                    Some(Pending { work: Some(Work::History(redo, g)), kind, granted: false, waiting_for: None, prepared: None, uploading: false });
+                self.steps.pending = Some(Pending {
+                    work: Some(Work::History(redo, g)),
+                    kind,
+                    granted: false,
+                    waiting_for: None,
+                    prepared: None,
+                    uploading: Vec::new(),
+                });
             }
         }
         self.drive(session);
@@ -436,24 +445,30 @@ impl<H: Hub> PdfLive<H> {
                 }
             }
         }
-        // An upload under the lock: send once it is in.
-        let sha = match self.steps.pending.as_ref() {
-            Some(Pending { uploading: true, prepared: Some(pr), .. }) => pr.base.sha256.clone(),
+        // Uploads under the lock: send once they are all in.
+        let left = match self.steps.pending.as_ref() {
+            Some(Pending { uploading, prepared: Some(_), .. }) if !uploading.is_empty() => uploading.clone(),
             _ => return,
         };
-        match self.content.base_put_done(&sha) {
-            None => {}
-            Some(Ok(())) => {
-                if let Some(p) = self.steps.pending.as_mut() {
-                    p.uploading = false;
+        let mut still = Vec::new();
+        for sha in left {
+            match self.content.base_put_done(&sha) {
+                None => still.push(sha),
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    log::info!("pdfcraft-live: a step upload failed: {e}");
+                    self.core.step_release(None);
+                    self.fail(session, STEP_FAILED);
+                    return;
                 }
-                self.send(session);
             }
-            Some(Err(e)) => {
-                log::info!("pdfcraft-live: a base upload failed: {e}");
-                self.core.step_release(None);
-                self.fail(session, STEP_FAILED);
-            }
+        }
+        let done = still.is_empty();
+        if let Some(p) = self.steps.pending.as_mut() {
+            p.uploading = still;
+        }
+        if done {
+            self.send(session);
         }
     }
 
@@ -490,7 +505,7 @@ impl<H: Hub> PdfLive<H> {
         let kind = p.kind;
         let work = p.work.take();
         let prepared = match work {
-            Some(Work::Edit(edit)) => self.prepare_edit(session, edit, kind)?,
+            Some(Work::Edit(edit)) => self.prepare_edit(session, *edit, kind)?,
             Some(Work::History(redo, g)) => self.prepare_history(redo, g)?,
             None => return Ok(()),
         };
@@ -500,21 +515,29 @@ impl<H: Hub> PdfLive<H> {
             }
             return Err(STEP_TOO_LARGE.to_owned());
         }
-        // Only a base made now goes up: an Undo or Redo names one the room already has (the
-        // pinned file, or a step's base already in the store).
-        let upload = prepared.base.inline.is_none() && prepared.history.is_none();
+        // Only what is made now goes up: an Undo or Redo names a base the room already has
+        // (the pinned file, or a step's base already in the store).
+        let mut uploads: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
+        if prepared.history.is_none() {
+            if prepared.base.inline.is_none() {
+                uploads.push((prepared.base.sha256.clone(), prepared.bytes.clone()));
+            }
+            uploads.extend(prepared.packages.iter().cloned());
+        }
         let (sha, bytes) = (prepared.base.sha256.clone(), prepared.bytes.clone());
         if let Some(p) = self.steps.pending.as_mut() {
             p.prepared = Some(prepared);
-            p.uploading = upload;
+            p.uploading = uploads.iter().map(|(s, _)| s.clone()).collect();
         }
-        self.content.keep_blob(&sha, bytes.clone());
-        if upload {
+        self.content.keep_blob(&sha, bytes);
+        if !uploads.is_empty() {
             if !self.content.has_blobs() {
                 return Err(STEP_TOO_LARGE.to_owned());
             }
             let now = self.now();
-            self.content.put_base(&sha, bytes, now);
+            for (sha, bytes) in uploads {
+                self.content.put_base(&sha, bytes, now);
+            }
             return Ok(());
         }
         self.send(session);
@@ -569,7 +592,7 @@ impl<H: Hub> PdfLive<H> {
                 label: Some(edit.label()),
             };
             let writes = vec![Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() }];
-            return Ok(Prepared { writes, undo, base, bytes, before: Some(before), history: None });
+            return Ok(Prepared { writes, undo, base, bytes, before: Some(before), history: None, packages: Vec::new() });
         }
         let local = Local { before: before.clone(), after: after.clone(), edit: edit.clone(), scope: Scope::Full };
         let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &[], step: true };
@@ -580,27 +603,33 @@ impl<H: Hub> PdfLive<H> {
         let bytes = Arc::new(new_base(&current, &stamped)?);
         let purge = purges(kind);
         let base = self.base_value(&bytes, kind, purge, false);
-        let mut writes = p.writes;
+        let writes = p.writes;
         let mut undo = p.undo;
-        // Pages whose content is a package (or blank, or a duplicate) now hold it in the base.
-        let after_snap = crate::read::snapshot(&stamped);
-        for (id, e) in &snap.pages {
-            if deleted(e) || !after_snap.pages.contains_key(id) {
-                continue;
+        // Every page whose content the step changed, and every page it added, carries its new
+        // content as a package too: a window that does not follow bases (an older build, which
+        // the relay admits) still shows the step's pages, and its own page edits start from them.
+        let mut packages = Vec::new();
+        let changed = changed_pages(&before, &stamped, &snap);
+        let mut writes = writes;
+        for (id, bytes) in changed {
+            let rev = snap.pages.get(&id).map_or(0, |e| match crate::content::PageContent::of(e) {
+                crate::content::PageContent::Package(p) => p.rev,
+                _ => 0,
+            }) + 1;
+            let sha = pagepack::sha256_hex(&bytes);
+            let inline = (bytes.len() <= MAX_INLINE_BYTES).then(|| bytes.clone());
+            let value = crate::content::Package { rev, sha256: sha.clone(), size: bytes.len() as u64, inline: inline.clone() }.value();
+            if inline.is_none() {
+                packages.push((sha, Arc::new(bytes)));
             }
-            let now = e.get(CONTENT).cloned().unwrap_or(Value::Null);
-            if now.is_null() || now.as_str() == Some(CONTENT_BASE) {
-                continue;
-            }
-            writes.push(Write::Key { root: RootName::Pages, id: id.clone(), key: CONTENT.into(), value: Value::from(CONTENT_BASE) });
-            undo.push(KeyWrite { root: RootName::Pages, id: id.clone(), key: CONTENT.into(), before: now, after: Value::from(CONTENT_BASE) });
+            set_content(&mut writes, &mut undo, &snap, &id, value);
         }
         if purge {
             purge_writes(&mut writes, &snap);
         }
         writes.push(Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() });
         undo.push(KeyWrite { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), before: base_before, after: base.value() });
-        Ok(Prepared { writes, undo: Group { writes: undo, label: Some(edit.label()) }, base, bytes, before: Some(before), history: None })
+        Ok(Prepared { writes, undo: Group { writes: undo, label: Some(edit.label()) }, base, bytes, before: Some(before), history: None, packages })
     }
 
     fn prepare_history(&mut self, redo: bool, g: Group) -> Result<Prepared, String> {
@@ -635,7 +664,15 @@ impl<H: Hub> PdfLive<H> {
             }
         };
         let inverse = ran.inverse.clone();
-        Ok(Prepared { writes: ran.writes, undo: Group::default(), base, bytes, before: None, history: Some((redo, g, inverse)) })
+        Ok(Prepared {
+            writes: ran.writes,
+            undo: Group::default(),
+            base,
+            bytes,
+            before: None,
+            history: Some((redo, g, inverse)),
+            packages: Vec::new(),
+        })
     }
 
     /// Send the prepared step as the one fenced op, then swap this engine to its base.
@@ -682,6 +719,10 @@ impl<H: Hub> PdfLive<H> {
 
     /// Follow the room's base: swap to the one the replica names when it is not the one shown.
     fn follow_base(&mut self, session: &mut Session) {
+        // The document service saves from the room's state and fetches the base itself.
+        if self.map.uid == craft_live::SERVICE_UID {
+            return;
+        }
         let Some(snap) = self.replica().map(PdfDoc::view_handle) else { return };
         let want = base_of(&snap);
         let want_sha = want.as_ref().map(|b| b.sha256.clone());
@@ -690,7 +731,7 @@ impl<H: Hub> PdfLive<H> {
             return;
         }
         // A step of this window sent and not settled yet swaps when it is sent.
-        if self.steps.pending.as_ref().is_some_and(|p| p.prepared.is_some() && p.uploading) {
+        if self.steps.pending.as_ref().is_some_and(|p| p.prepared.is_some() && !p.uploading.is_empty()) {
             return;
         }
         if want.as_ref().is_some_and(|b| b.last) {
@@ -767,6 +808,39 @@ fn same_but_rects(a: &Snapshot, b: &Snapshot) -> bool {
         && a.outline == b.outline
         && a.info == b.info
         && strip(&a.annots) == strip(&b.annots)
+}
+
+/// The pages of `after` whose content differs from `before`, or that `before` lacks, with their
+/// new content package; pages `before` held live by the same id are compared by package.
+fn changed_pages(before: &Document, after: &Document, snap: &Snapshot) -> Vec<(String, Vec<u8>)> {
+    let old: std::collections::HashMap<String, pdfcraft_cos::ObjRef> = crate::read::page_refs(before).into_iter().map(|(r, id)| (id, r)).collect();
+    let mut out = Vec::new();
+    for (r, id) in crate::read::page_refs(after) {
+        if snap.is_deleted(RootName::Pages, &id) {
+            continue;
+        }
+        let Ok(now) = pagepack::package(after, r) else { continue };
+        let same = old.get(&id).and_then(|o| pagepack::package(before, *o).ok()).is_some_and(|was| was == now);
+        if !same {
+            out.push((id, now));
+        }
+    }
+    out
+}
+
+/// Write page `id`'s `content` as `value`: into the step's new entry for it, else as a key.
+fn set_content(writes: &mut Vec<Write>, undo: &mut Vec<KeyWrite>, snap: &Snapshot, id: &str, value: Value) {
+    for w in writes.iter_mut() {
+        if let Write::Put { root: RootName::Pages, id: wid, entry } = w
+            && wid == id
+        {
+            entry.insert(CONTENT.into(), value);
+            return;
+        }
+    }
+    let before = snap.pages.get(id).and_then(|e| e.get(CONTENT)).cloned().unwrap_or(Value::Null);
+    writes.push(Write::Key { root: RootName::Pages, id: id.to_owned(), key: CONTENT.into(), value: value.clone() });
+    undo.push(KeyWrite { root: RootName::Pages, id: id.to_owned(), key: CONTENT.into(), before, after: value });
 }
 
 /// Split writes into updates within the replica's budget per update.

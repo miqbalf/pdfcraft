@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_live::testing::MemRelay;
 use pdfcraft_engine::{Edit, Hidden};
-use pdfcraft_live::docstep::{STEP_NO_SERVICE, UNDO_CONFLICT, base_of};
+use pdfcraft_live::docstep::{FINAL_TEXT, STEP_NO_SERVICE, STEP_OLD_CLIENT, UNDO_CONFLICT, base_of};
 use pdfcraft_live::gate::kind;
 use pdfcraft_live::{Gate, MemBlobs, Snapshot, gate};
 
@@ -96,7 +96,8 @@ fn an_attachment_reaches_every_window_as_the_new_base() {
     let base = base_of(peers[2].live.replica().expect("replica").view()).expect("the room names a base");
     assert_eq!(base.kind, kind::ATTACH);
     assert_eq!(base.by, "user0");
-    for p in &peers {
+    // The document service (peers[0]) saves from the room's state and does not follow it.
+    for p in &peers[1..] {
         assert_eq!(bytes_of(p), bytes_of(&peers[1]), "every window shows the same base");
         assert!(bytes_of(p).windows(9).any(|w| w == b"notes.bin"), "the attachment is in the file");
     }
@@ -211,4 +212,76 @@ fn without_the_document_service_a_step_is_refused_with_why() {
     let edit = attach("n.bin", 3);
     assert_eq!(peers[0].live.gate(&edit), Gate::Refused(STEP_NO_SERVICE.to_owned()));
     assert_eq!(peers[0].live.run_step(edit), Err(STEP_NO_SERVICE.to_owned()));
+}
+
+#[test]
+fn editors_join_with_the_steps_capability_and_the_version_2_schema() {
+    assert_eq!(pdfcraft_live::desktop::JOIN_CAPS, [craft_collab::CAP_STEPS]);
+    assert!(pdfcraft_live::schema().starts_with("pdfcraft/1_"), "the family stays, so older builds are never refused");
+}
+
+/// An editor of an older build (no `steps` capability) is never locked out: it edits as before,
+/// and while it is in the room whole-document changes wait, saying why.
+#[test]
+fn an_older_editor_keeps_editing_and_steps_wait_for_it() {
+    let relay = MemRelay::with_steps();
+    let bytes = Arc::new(fixture(1));
+    let mut peers = vec![
+        Peer::join_with(&relay, craft_live::SERVICE_UID, &bytes, &["step"]),
+        Peer::join_with(&relay, "new", &bytes, &["steps"]),
+        Peer::join_with(&relay, "old", &bytes, &[]),
+    ];
+    settle(&mut peers, &relay);
+    assert!(peers[2].live.editable(), "the older editor edits");
+    assert!(peers[2].apply(note(0, 10.0, "from the old build")));
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].annots_on(0), 1, "and its edits reach the others");
+    assert_eq!(peers[1].live.run_step(attach("w.bin", 3)), Err(STEP_OLD_CLIENT.to_owned()));
+}
+
+/// A step that adds or changes pages also writes them as content packages, so a window that
+/// lands the room without following its base (an older build joining later) shows them.
+#[test]
+fn a_window_that_ignores_the_base_still_shows_the_new_pages() {
+    let (relay, mut peers) = step_room(2, 2);
+    let other = Arc::new(fixture(3));
+    let insert = Edit::InsertPagesFrom { name: "other.pdf".into(), bytes: other, pages: None, at: 1, field_conflicts: Default::default() };
+    peers[1].live.run_step(insert).expect("step");
+    settle(&mut peers, &relay);
+    let mut snap = peers[2].live.replica().expect("replica").view().clone();
+    snap.doc.clear();
+    let mut old = pdfcraft_cos::Document::open(Arc::new(fixture(2))).expect("the pinned file");
+    pdfcraft_live::land_all(&mut old, &snap, &mut pdfcraft_live::Refs::default()).expect("lands");
+    pdfcraft_live::install_packages(&mut old, &snap, &mut |_| None).expect("the packages travel inline");
+    let shown = pdfcraft_live::snapshot(&old);
+    assert_eq!(shown.page_order(), snap.page_order(), "the same pages, in the same order");
+    let text = |doc: &pdfcraft_cos::Document, i: usize| {
+        let r = pdfcraft_live::read::page_refs(doc)[i].0;
+        pdfcraft_organize::pagepack::package(doc, r).expect("packages")
+    };
+    let new = pdfcraft_cos::Document::open(bytes_of(&peers[1])).expect("the new base");
+    for i in 0..5 {
+        assert_eq!(text(&old, i), text(&new, i), "page {} as the step made it", i + 1);
+    }
+}
+
+/// Protect is a final step: the protected file is the room's last word, every window leaves live
+/// editing, and the password is nowhere in the room or its blob store.
+#[test]
+fn protection_ends_live_editing_and_the_password_never_enters_the_room() {
+    let (relay, mut peers) = step_room(2, 1);
+    let store = MemBlobs::new();
+    for p in &mut peers {
+        p.live.set_blob_client(Box::new(store.client()));
+    }
+    let secret = "Pa55-word-that-must-not-travel";
+    let protect = Edit::Protect(pdfcraft_engine::Protection { open_password: Some(secret.into()), ..Default::default() });
+    assert!(matches!(gate(&protect), Gate::Step { .. }));
+    peers[1].live.run_step(protect).expect("step");
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].live.step_ended(), Some(FINAL_TEXT));
+    assert_eq!(peers[2].live.step_ended(), Some(FINAL_TEXT));
+    let state = craft_collab::Replica::state(peers[2].live.replica().expect("replica"));
+    assert!(!state.windows(secret.len()).any(|w| w == secret.as_bytes()), "not in the room's state");
+    assert!(!store.any_contains(secret.as_bytes()), "not in the blob store");
 }
