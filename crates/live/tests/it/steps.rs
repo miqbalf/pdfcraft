@@ -524,9 +524,11 @@ fn undo_of_a_purging_step_is_refused_with_why() {
     peers[1].live.run_step(Edit::RemoveHidden { which: vec![Hidden::Comments] }).expect("step");
     settle(&mut peers, &relay);
     let base = bytes_of(&peers[2]);
-    let _ = peers[1].undo();
+    // Undo is off, and says why (never an engine "Undid …" for a step it does not take back).
+    assert!(!peers[1].live.can_undo());
+    assert_eq!(peers[1].live.undo_refusal().as_deref(), Some(pdfcraft_live::docstep::PURGE_NO_UNDO));
+    assert!(!peers[1].undo(), "the engine takes no Undo");
     settle(&mut peers, &relay);
-    assert!(peers[1].told(pdfcraft_live::docstep::PURGE_NO_UNDO), "{:?}", peers[1].notices);
     assert_eq!(bytes_of(&peers[2]), base, "nothing moved");
     assert_eq!(peers[2].annots_on(0), 0, "no half undo");
 }

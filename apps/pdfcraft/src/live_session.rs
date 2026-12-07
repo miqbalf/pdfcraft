@@ -282,6 +282,10 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
 
     fn line(&self) -> LiveLine {
         match self.desk.status(&self.live) {
+            // A signed file is never edited live: the worker refuses it, so it never joins.
+            DeskStatus::Connecting | DeskStatus::ReadOnly if self.live.signed() => {
+                LiveLine::Ended(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned())
+            }
             DeskStatus::Connecting => LiveLine::Connecting,
             DeskStatus::Live { saved_at } => LiveLine::Live { saved: saved_at.map(hhmm) },
             DeskStatus::Reconnecting => LiveLine::Reconnecting,
@@ -341,6 +345,10 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
     fn loading_pages(&self) -> Vec<usize> {
         let loading = self.live.loading_pages();
         self.ids.iter().enumerate().filter(|(_, id)| loading.contains(id)).map(|(i, _)| i).collect()
+    }
+
+    fn undo_refusal(&self) -> Option<String> {
+        self.live.undo_refusal()
     }
 
     fn can_undo(&self) -> bool {

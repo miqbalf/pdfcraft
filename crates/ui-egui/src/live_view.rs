@@ -287,6 +287,9 @@ pub trait LiveLink {
         None
     }
     fn can_undo(&self) -> bool;
+    /// Why Undo is off when it is not just "nothing of yours to undo" (a step of mine removed
+    /// things for good); `None` otherwise. Required: a wrapping link hands it on.
+    fn undo_refusal(&self) -> Option<String>;
     fn can_redo(&self) -> bool;
     /// Tell the others where this editor is.
     fn here(&mut self, here: &LiveHere);
@@ -525,7 +528,10 @@ impl PdfCraftApp {
         }
         use pdfcraft_engine::commands::Needs;
         match spec.needs {
-            Needs::Undo => return (!link.can_undo()).then(|| tl!(NOTHING_OF_MINE_TEXT).to_owned()),
+            Needs::Undo => {
+                return (!link.can_undo())
+                    .then(|| link.undo_refusal().map_or_else(|| tl!(NOTHING_OF_MINE_TEXT).to_owned(), |why| tl!(&why).to_owned()));
+            }
             Needs::Redo => return (!link.can_redo()).then(|| tl!(NOTHING_TO_REDO_TEXT).to_owned()),
             _ => {}
         }
@@ -739,6 +745,8 @@ pub(crate) mod fake {
         pub steps_off: bool,
         /// The step line shown.
         pub step: Option<LiveStepLine>,
+        /// Why Undo is off (a purge), when it says more than "nothing of yours".
+        pub undo_refusal: Option<String>,
     }
 
     impl FakeLink {
@@ -758,6 +766,7 @@ pub(crate) mod fake {
                 ids: Rc::default(),
                 steps_off: false,
                 step: None,
+                undo_refusal: None,
             }
         }
     }
@@ -826,6 +835,9 @@ pub(crate) mod fake {
         }
         fn loading_pages(&self) -> Vec<usize> {
             self.loading.clone()
+        }
+        fn undo_refusal(&self) -> Option<String> {
+            self.undo_refusal.clone()
         }
         fn can_undo(&self) -> bool {
             self.can_undo
@@ -916,6 +928,23 @@ mod tests {
         for id in ["optimize.reduce", "optimize.advanced", "actions.distribution", "actions.optimize_scans"] {
             assert_eq!(command_class(id), None, "{id} writes a copy: not a live change");
         }
+    }
+
+    /// Undo after a step that removed things for good says so, and never "Undid …".
+    #[test]
+    fn undo_after_a_purging_step_says_why_and_undoes_nothing() {
+        let why = "This change removed things for good, so it can't be undone.";
+        let (mut app, doc, _) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.undo_refusal = Some(why.to_owned());
+            link
+        });
+        let generation = app.session.get(doc).unwrap().edit_generation();
+        let undo = pdfcraft_engine::commands::command("edit.undo").unwrap();
+        assert_eq!(app.live_command_refusal(undo).as_deref(), Some(why));
+        app.execute("edit.undo");
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t == why), "{:?}", app.toast);
+        assert_eq!(app.session.get(doc).unwrap().edit_generation(), generation);
     }
 
     /// After a step ended live editing, Save does not write the stale copy or say "Saved".

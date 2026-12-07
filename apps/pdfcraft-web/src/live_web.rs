@@ -67,6 +67,8 @@ pub struct WebLive {
     /// Joined now.
     pub on: Rc<Cell<bool>>,
     inner: Option<WebLinked>,
+    /// Why live editing ended in this page, shown as its live line from then on.
+    ended: Option<String>,
     /// A ticket that arrived while the file was fetched.
     pending: Option<String>,
     /// When the hub last got a ticket (page ms).
@@ -86,6 +88,7 @@ impl WebLive {
             joining: Rc::default(),
             asked,
             on,
+            ended: None,
             inner: None,
             pending: None,
             ticket_at: 0.0,
@@ -257,6 +260,7 @@ impl LiveLink for WebLive {
                         inner.live_mut().end(&mut app.session, reason);
                     }
                     self.on.set(false);
+                    self.ended = Some(reason.to_owned());
                     app.notify(pdfcraft_ui_egui::i18n::t(reason).to_owned());
                 }
                 LiveEvent::Failed(e) => {
@@ -279,6 +283,7 @@ impl LiveLink for WebLive {
             changed |= tick.changed;
             // The session ended inside (a step ended live editing here): this page goes on alone.
             if !tick.keep {
+                self.ended = Some(inner.ended_text());
                 self.inner = None;
                 self.on.set(false);
             }
@@ -328,6 +333,9 @@ impl LiveLink for WebLive {
     }
 
     fn line(&self) -> LiveLine {
+        if let Some(why) = &self.ended {
+            return LiveLine::Ended(why.clone());
+        }
         self.inner.as_ref().map_or(LiveLine::Connecting, LiveLink::line)
     }
 
@@ -353,6 +361,10 @@ impl LiveLink for WebLive {
 
     fn loading_pages(&self) -> Vec<usize> {
         self.inner.as_ref().map(LiveLink::loading_pages).unwrap_or_default()
+    }
+
+    fn undo_refusal(&self) -> Option<String> {
+        self.inner.as_ref()?.undo_refusal()
     }
 
     fn can_undo(&self) -> bool {

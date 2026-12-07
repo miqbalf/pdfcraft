@@ -58,6 +58,8 @@ pub(crate) struct Mapping {
     pub step_view: Option<std::sync::Arc<Snapshot>>,
     /// The base file this engine shows: its sha256, `None` for the pinned file (lane P1).
     pub base_shown: Option<String>,
+    /// A step of mine removed things for good: Undo stops there and says so.
+    pub purge_barrier: bool,
 }
 
 impl Mapping {
@@ -83,6 +85,7 @@ impl Mapping {
             doc_history: Vec::new(),
             step_view: None,
             base_shown: None,
+            purge_barrier: false,
         }
     }
 

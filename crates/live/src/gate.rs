@@ -10,6 +10,8 @@ pub const CONTENT_IN_PO_TEXT: &str = "Pages from another file can't be added whi
 /// Bytes the replica does not carry outside a step: today's text, kept for a room where steps
 /// are off.
 pub const NOT_SHARED_TEXT: &str = "This change isn't shared while others edit yet.";
+/// A signed or certified PDF is never edited live (the worker refuses it): the live line says so.
+pub const SIGNED_NOT_LIVE_TEXT: &str = "This PDF is signed or certified, so it can't be edited live. It opens without live editing.";
 /// Signed and certified PDFs are read-only in live (owner, 2026-11-28).
 pub const SIGNED_TEXT: &str = "Signed PDFs are read-only while others edit.";
 

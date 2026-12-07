@@ -35,6 +35,12 @@ pub struct Linked<H: Hub> {
 }
 
 impl<H: Hub> Linked<H> {
+    /// Why live editing ended here (a step ended it), for the page's live line once the session
+    /// is gone.
+    pub fn ended_text(&self) -> String {
+        self.live.step_ended().map_or_else(|| pdfcraft_live::docstep::BASE_FAILED_TEXT.to_owned(), str::to_owned)
+    }
+
     pub fn new(live: PdfLive<H>, doc: DocId, wall: Box<dyn FnMut() -> String>) -> Linked<H> {
         Linked {
             live,
@@ -182,6 +188,10 @@ impl<H: Hub> LiveLink for Linked<H> {
 
     fn line(&self) -> LiveLine {
         match self.live.status() {
+            // A signed file is never edited live: the worker refuses it, so it never joins.
+            LiveStatus::Connecting | LiveStatus::ReadOnly if self.live.signed() => {
+                LiveLine::Ended(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned())
+            }
             LiveStatus::Connecting => LiveLine::Connecting,
             LiveStatus::Live { .. } => LiveLine::Live { saved: self.saved.as_ref().map(|(_, at)| at.clone()) },
             LiveStatus::ReadOnly => LiveLine::ReadOnly,
@@ -240,6 +250,10 @@ impl<H: Hub> LiveLink for Linked<H> {
     fn loading_pages(&self) -> Vec<usize> {
         let loading = self.live.loading_pages();
         self.ids.iter().enumerate().filter(|(_, id)| loading.contains(id)).map(|(i, _)| i).collect()
+    }
+
+    fn undo_refusal(&self) -> Option<String> {
+        self.live.undo_refusal()
     }
 
     fn can_undo(&self) -> bool {
@@ -335,6 +349,35 @@ mod tests {
 
     fn pages(app: &PdfCraftApp) -> usize {
         app.session.get(app.views[0].id).unwrap().info.pages.len()
+    }
+
+    /// A signed file is never edited live (the worker refuses it): the live line says so instead
+    /// of "Connecting…".
+    #[test]
+    fn a_signed_file_shows_why_it_is_not_live() {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] /P 3 0 R /V 5 0 R >>",
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 10 20 10] /Contents <3000> /M (D:20261101000000Z) >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        let relay = MemRelay::new();
+        let app = window(&relay, "alice", &Arc::new(out));
+        let line = app.live_link.as_ref().unwrap().line();
+        assert_eq!(line, LiveLine::Ended(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned()), "{line:?}");
     }
 
     /// Bob deletes a page through the window: it goes as a tombstone, Alice's window follows

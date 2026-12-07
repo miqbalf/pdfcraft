@@ -401,6 +401,20 @@ impl<H: Hub> PdfLive<H> {
         self.steps.ended.as_deref()
     }
 
+    /// Why Undo is off while nothing of mine can be undone because a step removed things for
+    /// good ([`PURGE_NO_UNDO`]); `None` otherwise (the window says "nothing of yours to undo").
+    #[must_use]
+    pub fn undo_refusal(&self) -> Option<String> {
+        (!self.can_undo() && self.map.purge_barrier).then(|| PURGE_NO_UNDO.to_owned())
+    }
+
+    /// Whether the document is signed or certified: it is never edited live (the worker refuses
+    /// it), so a window shows [`crate::gate::SIGNED_NOT_LIVE_TEXT`] instead of "Connecting…".
+    #[must_use]
+    pub fn signed(&self) -> bool {
+        self.map.signed
+    }
+
     /// Whether this window's own whole-document step is still being made.
     #[must_use]
     pub fn step_pending(&self) -> bool {
@@ -939,6 +953,12 @@ impl<H: Hub> PdfLive<H> {
                 let Some(pr) = self.steps.pending.as_mut().and_then(|p| p.prepared.as_mut()) else { return };
                 match pr.history.take() {
                     Some((redo, _, inverse)) => self.map.undo.done(redo, inverse),
+                    // A step that removed things for good is not undone (review I1): Undo stops
+                    // before it, saying why, instead of taking it back.
+                    None if is_purge_group(&pr.undo) => {
+                        self.map.undo.clear();
+                        self.map.purge_barrier = true;
+                    }
                     None => self.map.undo.record(pr.undo.clone()),
                 }
                 pr.before = None;
