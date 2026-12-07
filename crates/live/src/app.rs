@@ -463,6 +463,7 @@ impl LiveApp<Pdf> for PdfApp<'_> {
 
     fn reset(&mut self, space: u32) {
         self.map.undo.clear();
+        self.map.purge_barrier = false;
         self.map.doc_history.clear();
         self.map.tombs.told.clear();
         self.map.tombs.recent.clear();

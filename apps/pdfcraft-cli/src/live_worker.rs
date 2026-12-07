@@ -51,7 +51,7 @@ pub const MAX_UNSAVED_MS: u64 = 120_000;
 /// Why a file is not edited live; each ends with what the editor sees next.
 pub const PASSWORD_TEXT: &str = "This PDF needs a password to open, so it can't be edited live. It opens without live editing.";
 pub const XFA_TEXT: &str = "This PDF is a dynamic XFA form, which can't be edited live. It opens without live editing.";
-pub const SIGNED_TEXT: &str = "This PDF is signed or certified, so it can't be edited live. It opens without live editing.";
+pub const SIGNED_TEXT: &str = pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT;
 pub const DAMAGED_TEXT: &str =
     "This PDF is damaged and could only be saved by rewriting all of it, so it can't be edited live. It opens without live editing.";
 

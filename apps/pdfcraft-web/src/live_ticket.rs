@@ -246,10 +246,71 @@ pub fn host_status(status: &LiveStatus) -> (HostStatus, Option<String>) {
     }
 }
 
+/// Why live editing ended in this page, kept as its live line once no session is left
+/// (P1 review): a step ended it, the page was told to end, or the room's file is signed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndedLine {
+    why: Option<String>,
+    /// The page's host was told (once).
+    told: bool,
+}
+
+impl EndedLine {
+    /// The room's file opened: a signed or certified one is never edited live (the worker
+    /// refuses it), so no session starts and the line says why; any other clears an earlier end.
+    /// True when live editing may start.
+    pub fn opened(&mut self, signed: bool) -> bool {
+        if signed {
+            self.end(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT);
+            false
+        } else {
+            *self = EndedLine::default();
+            true
+        }
+    }
+
+    /// Live editing ended for `why`.
+    pub fn end(&mut self, why: &str) {
+        self.why = Some(why.to_owned());
+        self.told = false;
+    }
+
+    /// The ended line, if live editing ended here.
+    #[must_use]
+    pub fn line(&self) -> Option<&str> {
+        self.why.as_deref()
+    }
+
+    /// The reason to post to the page's host as an ended live-state, once, and only for a window
+    /// a room asked to join (a window that is not a room's keeps its old behaviour).
+    pub fn take_report(&mut self, asked: bool) -> Option<String> {
+        if !asked || self.told {
+            return None;
+        }
+        let why = self.why.clone()?;
+        self.told = true;
+        Some(why)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_line_is_cleared_by_a_new_open_and_told_once_only_when_asked() {
+        let mut e = EndedLine::default();
+        assert!(!e.opened(true), "a signed file does not start live");
+        assert_eq!(e.line(), Some(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT));
+        assert_eq!(e.take_report(false), None, "a window not asked to join posts nothing");
+        assert_eq!(e.take_report(true).as_deref(), Some(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT));
+        assert_eq!(e.take_report(true), None, "once");
+        assert!(e.opened(false), "an unsigned file joins after a signed view");
+        assert_eq!(e.line(), None, "the earlier end is gone");
+        e.end("ended");
+        assert_eq!(e.take_report(true).as_deref(), Some("ended"));
+    }
 
     #[test]
     fn the_page_joins_naming_the_steps_capability() {

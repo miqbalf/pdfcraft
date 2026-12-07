@@ -68,7 +68,7 @@ pub struct WebLive {
     pub on: Rc<Cell<bool>>,
     inner: Option<WebLinked>,
     /// Why live editing ended in this page, shown as its live line from then on.
-    ended: Option<String>,
+    ended: lt::EndedLine,
     /// A ticket that arrived while the file was fetched.
     pending: Option<String>,
     /// When the hub last got a ticket (page ms).
@@ -88,7 +88,7 @@ impl WebLive {
             joining: Rc::default(),
             asked,
             on,
-            ended: None,
+            ended: lt::EndedLine::default(),
             inner: None,
             pending: None,
             ticket_at: 0.0,
@@ -154,6 +154,7 @@ impl WebLive {
     fn open(&mut self, app: &mut PdfCraftApp, message: &LiveMessage, bytes: Vec<u8>) {
         let access = lt::ticket_access(message.ticket());
         let uid = lt::ticket_uid(message.ticket()).unwrap_or_else(|| "user".to_owned());
+        let ended = &mut self.ended;
         let started = (|| -> Started {
             relay_on_page_host(&message.relay_url).map_err(|e| (e, false))?;
             let blobs = blob_routes(&message.file_url, &message.room, message.ticket()).map_err(|e| (e, false))?;
@@ -171,6 +172,11 @@ impl WebLive {
             hub.set_wake(&wake);
             app.open_bytes(&message.file_name, None, bytes).map_err(|e| (e, false))?;
             let doc = app.views.last().map(|v| v.id).ok_or_else(|| ("the file did not open".to_owned(), false))?;
+            // The room's file is signed or certified: never live (the worker refuses it); the
+            // page shows why and goes on for one person.
+            if !ended.opened(app.session.get(doc).is_some_and(pdfcraft_engine::Document::is_signed)) {
+                return Err((pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned(), true));
+            }
             let mut live = PdfLive::start(hub, &message.room, &mut app.session, doc, &uid, access).map_err(|e| {
                 let final_ = matches!(e, LiveFail::TooLarge(_));
                 (e.to_string(), final_)
@@ -207,7 +213,17 @@ impl WebLive {
     /// `live-state` to the page: at once when the state or its reason changes, otherwise at most
     /// once a second.
     fn report(&mut self) {
-        let Some(inner) = self.inner.as_ref() else { return };
+        let Some(inner) = self.inner.as_ref() else {
+            // No session: an end is posted to the page once, as broken (reopen the file), and
+            // only for a window a room asked to join.
+            if let Some(why) = self.ended.take_report(self.asked.get()) {
+                let report = LiveState { state: craft_web_host::live::LiveStatus::Broken, reason: Some(why), saved_at: None, peers: Vec::new() };
+                if let Err(e) = self.host.post_live_state(&report) {
+                    log::warn!("pdfcraft-web: live-state not delivered: {e}");
+                }
+            }
+            return;
+        };
         let now = js_sys::Date::now();
         if let Some((marker, _)) = inner.saved()
             && self.saved_iso.as_ref().is_none_or(|(seen, _)| seen != marker)
@@ -260,7 +276,7 @@ impl LiveLink for WebLive {
                         inner.live_mut().end(&mut app.session, reason);
                     }
                     self.on.set(false);
-                    self.ended = Some(reason.to_owned());
+                    self.ended.end(reason);
                     app.notify(pdfcraft_ui_egui::i18n::t(reason).to_owned());
                 }
                 LiveEvent::Failed(e) => {
@@ -278,21 +294,12 @@ impl LiveLink for WebLive {
                 },
             }
         }
-        // A signed or certified file is never edited live (the worker refuses it): with no
-        // session yet, the live line says so instead of "Connecting…".
-        if self.inner.is_none()
-            && self.ended.is_none()
-            && app.views.iter().any(|v| app.session.get(v.id).is_some_and(pdfcraft_engine::Document::is_signed))
-        {
-            self.ended = Some(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned());
-            changed = true;
-        }
         if let Some(inner) = self.inner.as_mut() {
             let tick = inner.frame(app);
             changed |= tick.changed;
             // The session ended inside (a step ended live editing here): this page goes on alone.
             if !tick.keep {
-                self.ended = Some(inner.ended_text());
+                self.ended.end(&inner.ended_text());
                 self.inner = None;
                 self.on.set(false);
             }
@@ -342,8 +349,10 @@ impl LiveLink for WebLive {
     }
 
     fn line(&self) -> LiveLine {
-        if let Some(why) = &self.ended {
-            return LiveLine::Ended(why.clone());
+        if self.inner.is_none()
+            && let Some(why) = self.ended.line()
+        {
+            return LiveLine::Ended(why.to_owned());
         }
         self.inner.as_ref().map_or(LiveLine::Connecting, LiveLink::line)
     }

@@ -588,9 +588,28 @@ impl PdfCraftApp {
 
     /// The presence bar and the status line along the bottom of the window, and the notices
     /// over the document, while the live document is the active one.
+    /// The line the live bar shows when the link has no session left but live editing ended
+    /// with a reason (a step ended it, or the room's file is signed); `None` otherwise.
+    pub(crate) fn live_bar_ended(&self) -> Option<String> {
+        let link = self.live_link.as_ref()?;
+        if link.doc().is_some() {
+            return None;
+        }
+        matches!(link.line(), LiveLine::Ended(_)).then(|| link.line().text())
+    }
+
     pub(crate) fn live_bar(&mut self, ui: &mut egui::Ui) {
         let Some(link) = self.live_link.as_ref() else { return };
-        let Some(id) = link.doc() else { return };
+        let Some(id) = link.doc() else {
+            // No session left: the bar still says why live editing ended.
+            if let Some(text) = self.live_bar_ended() {
+                let t = crate::theme::Tokens::get(ui.ctx());
+                egui::Panel::bottom("live-bar").resizable(false).show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).color(t.text_muted));
+                });
+            }
+            return;
+        };
         if self.active_ids().map(|(_, a)| a) != Some(id) {
             return;
         }
@@ -747,6 +766,9 @@ pub(crate) mod fake {
         pub step: Option<LiveStepLine>,
         /// Why Undo is off (a purge), when it says more than "nothing of yours".
         pub undo_refusal: Option<String>,
+        /// No session left (the link ended), and the ended line.
+        pub docless: bool,
+        pub ended_line: Option<String>,
     }
 
     impl FakeLink {
@@ -767,13 +789,15 @@ pub(crate) mod fake {
                 steps_off: false,
                 step: None,
                 undo_refusal: None,
+                docless: false,
+                ended_line: None,
             }
         }
     }
 
     impl LiveLink for FakeLink {
         fn doc(&self) -> Option<DocId> {
-            Some(self.doc)
+            (!self.docless).then_some(self.doc)
         }
         fn frame(&mut self, app: &mut PdfCraftApp) -> LiveTick {
             let remote = std::mem::take(&mut *self.remote.borrow_mut());
@@ -825,6 +849,9 @@ pub(crate) mod fake {
             std::mem::take(&mut self.notices)
         }
         fn line(&self) -> LiveLine {
+            if let Some(why) = &self.ended_line {
+                return LiveLine::Ended(why.clone());
+            }
             if self.held.is_some() { LiveLine::Connecting } else { LiveLine::Live { saved: Some("10:42".into()) } }
         }
         fn peers(&self) -> Vec<LivePeer> {
@@ -928,6 +955,27 @@ mod tests {
         for id in ["optimize.reduce", "optimize.advanced", "actions.distribution", "actions.optimize_scans"] {
             assert_eq!(command_class(id), None, "{id} writes a copy: not a live change");
         }
+    }
+
+    /// With no session left, the live bar still shows why live editing ended; a link that is
+    /// only connecting shows no bar (a window that is not a room's keeps its old look).
+    #[test]
+    fn the_live_bar_shows_an_ended_line_without_a_session() {
+        let (mut app, _, _) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.docless = true;
+            link.ended_line = Some("Signed: not live".into());
+            link
+        });
+        assert_eq!(app.live_bar_ended().as_deref(), Some("Signed: not live"));
+        let (app2, _, _) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.docless = true;
+            link
+        });
+        assert_eq!(app2.live_bar_ended(), None);
+        app.live_link = None;
+        assert_eq!(app.live_bar_ended(), None);
     }
 
     /// Undo after a step that removed things for good says so, and never "Undid …".

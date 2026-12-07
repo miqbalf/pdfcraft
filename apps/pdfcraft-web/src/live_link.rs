@@ -351,6 +351,55 @@ mod tests {
         app.session.get(app.views[0].id).unwrap().info.pages.len()
     }
 
+    /// A window joined with the steps capability (the room's editors), and the document
+    /// service (`step`), which the room needs before it takes steps.
+    fn steps_window(relay: &MemRelay, uid: &str, bytes: &Arc<Vec<u8>>) -> PdfCraftApp {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("live.pdf", None, bytes.to_vec()).unwrap();
+        let doc = app.views[0].id;
+        let hub = relay.connect_with_caps(uid, uid, true, &["steps"]);
+        let live = PdfLive::start(hub, ROOM, &mut app.session, doc, uid, Access::Edit).unwrap();
+        app.live_link = Some(Box::new(Linked::<MemHub>::new(live, doc, Box::new(|| "10:42".to_owned()))));
+        app
+    }
+
+    /// Through the real window link: after a step that removed comments for good, Undo is
+    /// greyed with why, running it says so, and nothing is undone (never "Undid …").
+    #[test]
+    fn undo_after_removing_comments_for_good_says_why_through_the_window() {
+        let relay = MemRelay::with_steps();
+        let bytes = Arc::new(fixture());
+        let mut svc_session = pdfcraft_engine::Session::new();
+        let sdoc = svc_session.open("live.pdf", None, bytes.clone(), None).unwrap();
+        let svc_hub = relay.connect_with_caps(craft_live::SERVICE_UID, "Document service", true, &["step"]);
+        let mut svc = PdfLive::start(svc_hub, ROOM, &mut svc_session, sdoc, craft_live::SERVICE_UID, Access::Edit).unwrap();
+        let mut alice = steps_window(&relay, "alice", &bytes);
+        let mut bob = steps_window(&relay, "bob", &bytes);
+        let mut settle_all = |alice: &mut PdfCraftApp, bob: &mut PdfCraftApp| {
+            for _ in 0..300 {
+                alice.live_link_frame();
+                bob.live_link_frame();
+                svc.pump(&mut svc_session);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        settle_all(&mut alice, &mut bob);
+        let shape = pdfcraft_engine::Shape::Note { at: [20.0, 200.0], icon: pdfcraft_engine::NoteIcon::Comment };
+        let style = pdfcraft_engine::Style::default_for(&shape);
+        let note = Edit::AddAnnotation(pdfcraft_engine::NewAnnotation { page: 0, style, shape, contents: "bob's".into(), author: "Bob".into() });
+        assert!(bob.apply_edit(note));
+        settle_all(&mut alice, &mut bob);
+        assert!(alice.apply_edit(Edit::RemoveHidden { which: vec![pdfcraft_engine::Hidden::Comments] }), "the step is asked for");
+        settle_all(&mut alice, &mut bob);
+        let why = pdfcraft_live::docstep::PURGE_NO_UNDO;
+        assert_eq!(alice.live_link.as_ref().unwrap().undo_refusal().as_deref(), Some(why));
+        assert!(!alice.command_ready("edit.undo"), "Undo is greyed");
+        let generation = alice.session.get(alice.views[0].id).unwrap().edit_generation();
+        alice.execute("edit.undo");
+        assert!(alice.toast.as_ref().is_some_and(|(t, _)| t == why), "{:?}", alice.toast);
+        assert_eq!(alice.session.get(alice.views[0].id).unwrap().edit_generation(), generation, "nothing undone");
+    }
+
     /// A signed file is never edited live (the worker refuses it): the live line says so instead
     /// of "Connecting…".
     #[test]
