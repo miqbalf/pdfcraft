@@ -396,6 +396,11 @@ pub struct PdfWorkerDoc<H: Hub> {
     final_written: AtomicBool,
     /// Editors in the room when the end was last told.
     told_end: usize,
+    /// An older build's page edit reached the room after a step (review O1): the editors'
+    /// sessions end with [`UPDATE_TEXT`] (the relay normally refuses such editors already).
+    outdated: bool,
+    /// Since when the room's base file has not arrived (review N3).
+    base_missing_since: Mutex<Option<Instant>>,
 }
 
 /// What the room is seen as holding: the newest shared state read, and that state with each page
@@ -513,6 +518,8 @@ impl DocumentService for PdfService {
             complete: AtomicBool::new(true),
             final_written: AtomicBool::new(false),
             told_end: 0,
+            outdated: false,
+            base_missing_since: Mutex::new(None),
         })
     }
 
@@ -681,6 +688,11 @@ fn append(prev: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Res
     Ok(bytes)
 }
 
+/// The editors' text when an older build edited a room that holds a whole-document step.
+pub const UPDATE_TEXT: &str = "This file was changed with a newer udinCraft. Update udinCraft to edit it live.";
+/// How long the room's base file may stay missing before saving stops (review N3).
+pub const BASE_GIVE_UP: Duration = Duration::from_secs(10 * 60);
+
 /// The editors' text when a final step (protection changed) ends the room.
 pub const FINAL_TEXT: &str = pdfcraft_live::docstep::FINAL_TEXT;
 
@@ -735,6 +747,22 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         let peers = self.live.pump(&mut self.session);
         self.refresh();
         let editors = peers.iter().filter(|p| uid_of(&p.id) != SERVICE_UID).count();
+        if !self.outdated && pdfcraft_live::docstep::older_edit_after_step(&self.view.latest) {
+            log::warn!("live-worker: doc:{}: an older editor changed a page after a step; its edit is not saved and the session ends", self.room);
+            self.outdated = true;
+            self.told_end = 0;
+        }
+        if self.outdated && editors > 0 && editors != self.told_end {
+            for (kind, key) in [(NOTICE_KIND, "text"), (ENDED_KIND, "reason")] {
+                let msg =
+                    craft_collab::ClientMsg::Ephemeral { doc: self.doc_id.clone(), kind: kind.to_owned(), payload: json!({ key: UPDATE_TEXT }) };
+                if let Err(e) = self.live.core_mut().hub_mut().send(msg) {
+                    log::warn!("live-worker: doc:{}: the end of the session did not go out: {e}", self.room);
+                }
+            }
+            self.told_end = editors;
+            return editors;
+        }
         // After a final step: end every editor's session, and again whenever someone joins (an
         // older build that ignores the base would otherwise edit into a file no longer written).
         if self.final_written.load(Ordering::SeqCst) && editors > 0 && editors != self.told_end {
@@ -790,6 +818,12 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         if let Some(b) = &plan.base
             && (missing.contains(&b.sha256) || b.chain.iter().any(|c| missing.contains(&c.sha256)))
         {
+            let mut since = lock(&self.base_missing_since);
+            let first = *since.get_or_insert_with(Instant::now);
+            if first.elapsed() > BASE_GIVE_UP {
+                return Err("the room's base file never arrived from the blob store".into());
+            }
+            drop(since);
             log::warn!("live-worker: doc:{}: the room's base file is not here yet; the file keeps its last save", self.room);
             self.complete.store(false, Ordering::SeqCst);
             return Ok(lock(&self.last).bytes.to_vec());
@@ -812,6 +846,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
             // Nothing changed since the last write: nothing is appended.
             return Ok(last.bytes.to_vec());
         }
+        *lock(&self.base_missing_since) = None;
         let base = self.base_bytes(&plan, &blobs)?;
         // A final step (protection changed): its file is written as it is.
         if plan.base.as_ref().is_some_and(|b| b.last) {

@@ -120,6 +120,8 @@ pub struct StepLine {
 /// The most page packages a step writes for older builds (review I7): past it the base alone
 /// carries the step's pages.
 pub const PACKAGES_BUDGET: usize = 4 << 20;
+/// How long a window waits for the room's base file before it leaves live editing (review N3).
+pub const LOADING_GIVE_UP_MS: f64 = 5.0 * 60_000.0;
 /// How long a drained step waits for another editor's page hold before it gives up (review N2).
 pub const HOLD_WAIT_MS: f64 = 3000.0;
 /// A page edit of this window was superseded by another editor's whole-document change.
@@ -152,6 +154,11 @@ pub struct BaseValue {
     /// (`full`) or is appended to it (an incremental update), and `inline` is the last
     /// segment's bytes. A step then uploads only what it appended.
     pub chain: Vec<Seg>,
+    /// The sha256 of every page package the room held when the step ran: the step's holder had
+    /// them installed, so the base holds them. A package not among them that names another base
+    /// raced the step and was not kept (review F1); one without any base is an older build's
+    /// edit made after the step (review O1).
+    pub baked: Vec<String>,
 }
 
 /// One part of a base file's chain ([`BaseValue::chain`]): a blob named by its sha256.
@@ -162,6 +169,9 @@ pub struct Seg {
     /// The whole file (else bytes appended to what comes before).
     pub full: bool,
 }
+
+/// The most baked package names a base carries.
+pub const MAX_BAKED: usize = 100_000;
 
 /// The longest chain a base carries; past it a step sends the whole file again.
 pub const MAX_CHAIN: usize = 64;
@@ -207,6 +217,9 @@ impl BaseValue {
         m.insert("by".into(), json!(self.by));
         m.insert("rewrite".into(), json!(self.rewrite));
         m.insert("final".into(), json!(self.last));
+        if !self.baked.is_empty() {
+            m.insert("baked".into(), Value::Array(self.baked.iter().map(|b| json!(b)).collect()));
+        }
         if !self.chain.is_empty() {
             let chain: Vec<Value> = self.chain.iter().map(|c| json!({"sha256": c.sha256, "size": c.size, "full": c.full})).collect();
             m.insert("chain".into(), Value::Array(chain));
@@ -248,6 +261,11 @@ impl BaseValue {
             rewrite: m.get("rewrite").and_then(Value::as_bool).unwrap_or(false),
             last: m.get("final").and_then(Value::as_bool).unwrap_or(false),
             chain,
+            baked: m
+                .get("baked")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).filter(|s| is_sha256(s)).take(MAX_BAKED).map(str::to_owned).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -338,6 +356,8 @@ pub(crate) struct DocSteps {
     paused_since: Option<f64>,
     /// Since when a drained step has waited for another editor's page hold.
     held_since: Option<f64>,
+    /// Since when this window has waited for the room's base file.
+    loading_since: Option<f64>,
 }
 
 impl DocSteps {
@@ -706,6 +726,7 @@ impl<H: Hub> PdfLive<H> {
             rewrite: rewrite || prev.is_some_and(|b| b.rewrite),
             last,
             chain: Vec::new(),
+            baked: self.replica().map(|r| packages_held(r.view())).unwrap_or_default(),
         }
     }
 
@@ -881,6 +902,7 @@ impl<H: Hub> PdfLive<H> {
                     rewrite: false,
                     last: false,
                     chain: Vec::new(),
+                    baked: Vec::new(),
                 };
                 (b, bytes)
             }
@@ -987,6 +1009,14 @@ impl<H: Hub> PdfLive<H> {
                 }
                 let now = self.now();
                 self.content.want_blob(&missing, now);
+                // A base that never arrives ends live editing here after a bound (review N3).
+                let since = *self.steps.loading_since.get_or_insert(now);
+                if now - since > LOADING_GIVE_UP_MS {
+                    self.steps.loading = None;
+                    self.steps.loading_since = None;
+                    self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+                    return;
+                }
                 self.steps.loading = Some((b.sha256.clone(), b.by.clone()));
                 return;
             }
@@ -999,6 +1029,7 @@ impl<H: Hub> PdfLive<H> {
             return;
         }
         self.steps.loading = None;
+        self.steps.loading_since = None;
         self.swap(session, bytes);
     }
 
@@ -1017,10 +1048,13 @@ impl<H: Hub> PdfLive<H> {
         // A page edit of mine the room holds but which was made on another base is superseded.
         if let Some(snap) = self.replica().map(PdfDoc::view_handle) {
             let named = base_sha(&snap);
+            let baked = base_of(&snap).map(|b| b.baked).unwrap_or_default();
+            // Only an edit the step's holder did not have: one the base holds was kept (F1).
             let lost = self.content.mine.iter().any(|(id, mine)| {
-                snap.pages.get(id).is_some_and(
-                    |e| matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p) if p.sha256 == *mine && p.base != named),
-                )
+                snap.pages.get(id).is_some_and(|e| {
+                    matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p)
+                        if p.sha256 == *mine && p.base != named && !baked.contains(mine))
+                })
             });
             if lost {
                 self.content.mine.clear();
@@ -1155,6 +1189,33 @@ fn set_content(writes: &mut Vec<Write>, undo: &mut Vec<KeyWrite>, snap: &Snapsho
     undo.push(KeyWrite { root: RootName::Pages, id: id.to_owned(), key: CONTENT.into(), before, after: value });
 }
 
+/// The sha256 of every page content package `snap` holds (in the room or superseded).
+#[must_use]
+pub fn packages_held(snap: &Snapshot) -> Vec<String> {
+    let mut out: Vec<String> = snap
+        .pages
+        .values()
+        .filter_map(|e| match crate::content::PageContent::of(e) {
+            crate::content::PageContent::Package(p) => Some(p.sha256),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether `snap` holds a page edit from an older build made after the room took a step: a
+/// package naming no base that the step did not bake in (review O1).
+#[must_use]
+pub fn older_edit_after_step(snap: &Snapshot) -> bool {
+    let Some(b) = base_of(snap) else { return false };
+    snap.pages.iter().any(|(_, e)| {
+        !crate::schema::deleted(e)
+            && matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p) if p.base.is_none() && !b.baked.contains(&p.sha256))
+    })
+}
+
 /// Split writes into updates within the replica's budget per update.
 fn chunks(writes: &[Write]) -> Vec<Vec<Write>> {
     let mut out: Vec<Vec<Write>> = Vec::new();
@@ -1249,6 +1310,7 @@ mod tests {
             rewrite: true,
             last: false,
             chain: Vec::new(),
+            baked: vec!["e".repeat(64)],
         };
         assert_eq!(BaseValue::of(&b.value()), Some(b.clone()));
         let chained =

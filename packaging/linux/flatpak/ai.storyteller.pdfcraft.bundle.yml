@@ -126,5 +126,5 @@ modules:
         path: stage
       - type: git
         url: https://github.com/storytold/craft-i18n
-        commit: afdae099696cef5d7f0c94e61028955073390b3c
+        commit: 47b2b815e548e74c306b59b730f8a8a4dd574fe7
         dest: craft-i18n

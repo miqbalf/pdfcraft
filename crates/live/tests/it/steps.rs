@@ -637,3 +637,57 @@ fn a_page_undo_across_a_step_says_it_was_skipped() {
     assert!(peers[2].told(&pdfcraft_live::content::content_undo_skipped_text(1)), "{:?}", peers[2].notices);
     assert!(page_text(&peers[1], 0).contains("Edited"));
 }
+
+// ── fix round 3 (re-review round 2) ──────────────────────────────────────────────────────────
+
+/// F1 (the reviewer's probe): a page edit that reached everyone before a step is in the step's
+/// base: its author is never told it was not kept.
+#[test]
+fn a_kept_page_edit_is_not_reported_lost() {
+    let (relay, mut peers) = step_room(2, 1);
+    peers[2].live.run_content(text_line(0, "BobKept")).expect("runs");
+    for _ in 0..10 {
+        settle(&mut peers, &relay);
+        if peers.iter().all(|p| !p.live.content_pending()) {
+            break;
+        }
+    }
+    assert!(page_text(&peers[1], 0).contains("BobKept"));
+    peers[1].live.run_step(attach("k.bin", 10)).expect("step");
+    settle(&mut peers, &relay);
+    assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "the step ran");
+    for p in &peers[1..] {
+        assert!(page_text(p, 0).contains("BobKept"), "kept everywhere");
+    }
+    assert!(!peers[2].told(pdfcraft_live::docstep::EDIT_SUPERSEDED), "Bob is not told to redo it: {:?}", peers[2].notices);
+    // A second step does not tell him either.
+    peers[1].live.run_step(attach("k2.bin", 10)).expect("step");
+    settle(&mut peers, &relay);
+    assert!(!peers[2].told(pdfcraft_live::docstep::EDIT_SUPERSEDED), "{:?}", peers[2].notices);
+}
+
+/// N3: a base whose bytes never arrive ends live editing in a window after a bound, with why.
+#[test]
+fn a_base_that_never_arrives_ends_live_editing_after_a_bound() {
+    let (relay, mut peers) = step_room(2, 1);
+    let store = MemBlobs::new();
+    for p in &mut peers {
+        p.live.set_blob_client(Box::new(store.client()));
+    }
+    let t = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+    {
+        let c = t.clone();
+        peers[2].live.set_clock(Box::new(move || c.load(std::sync::atomic::Ordering::Relaxed) as f64));
+    }
+    // The blob store stops answering fetches; Alice's step still goes out.
+    store.fail_gets(1_000_000);
+    peers[1].live.run_step(attach("far.bin", 400 * 1024)).expect("step");
+    settle(&mut peers, &relay);
+    assert!(base_of(peers[1].live.replica().expect("replica").view()).is_some(), "the step ran");
+    assert!(peers[2].live.base_loading(), "Bob waits for the base");
+    t.fetch_add(6 * 60_000, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..5 {
+        peers[2].pump();
+    }
+    assert_eq!(peers[2].live.step_ended(), Some(pdfcraft_live::docstep::BASE_FAILED_TEXT));
+}

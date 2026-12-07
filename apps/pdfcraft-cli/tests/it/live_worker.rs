@@ -920,6 +920,7 @@ fn with_base(state: &[u8], bytes: &[u8], rewrite: bool, last: bool) -> Vec<u8> {
         rewrite,
         last,
         chain: Vec::new(),
+        baked: Vec::new(),
     };
     let mut d = PdfDoc::from_state(state).expect("state");
     d.set_client(77).expect("space");
@@ -979,6 +980,7 @@ fn with_blob_base(state: &[u8], bytes: &[u8]) -> Vec<u8> {
         rewrite: false,
         last: false,
         chain: Vec::new(),
+        baked: Vec::new(),
     };
     let mut d = PdfDoc::from_state(state).expect("state");
     d.set_client(77).expect("space");
@@ -1059,10 +1061,53 @@ fn a_chained_base_is_put_together_and_saved() {
         rewrite: false,
         last: false,
         chain: vec![pdfcraft_live::docstep::Seg { sha256: pagepack::sha256_hex(&delta), size: delta.len() as u64, full: false }],
+        baked: Vec::new(),
     };
     let mut d = PdfDoc::from_state(&rig.checkpoint()).expect("state");
     d.set_client(77).expect("space");
     d.write(&[Write::Key { root: RootName::Doc, id: "base".into(), key: "v".into(), value: value.value() }]).expect("write");
     let bytes = rig.save(&d.state());
     assert!(bytes.starts_with(&whole), "the save is an update of the put-together base");
+}
+
+/// O1: an older build's page edit (a package naming no base) that reaches a room after a step
+/// is never dropped silently: the editors' sessions end with the update text.
+#[test]
+fn an_older_editors_page_edit_after_a_step_ends_the_session_with_the_update_text() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let page = first_page_id(&rig.base);
+    let moved = pages_pdf(1, "Moved", "");
+    // The room took a step (bob, space 77, writes it as a step would).
+    let mut bob = raw_peer(&rig.relay, ROOM, &rig.base, || {});
+    let base = pdfcraft_live::BaseValue {
+        generation: 1,
+        sha256: pagepack::sha256_hex(&moved),
+        size: moved.len() as u64,
+        inline: Some(moved.clone()),
+        kind: "attach".into(),
+        by: "bob".into(),
+        rewrite: false,
+        last: false,
+        chain: Vec::new(),
+        baked: Vec::new(),
+    };
+    bob.edit(|d| d.write(&[Write::Key { root: RootName::Doc, id: "base".into(), key: "v".into(), value: base.value() }])).expect("step");
+    bob.pump();
+    rig.settle();
+    let mut notices = Vec::new();
+    for _ in 0..8 {
+        rig.settle();
+        notices.extend(rig.editor.live.take_notices().into_iter().map(|n| n.text));
+    }
+    assert!(!notices.iter().any(|n| n == service::UPDATE_TEXT), "nothing older yet: {notices:?}");
+    // Then an older build edits page 1: its package names no base.
+    let old_edit = content_of(&edited_package(), true);
+    bob.edit(|d| d.write(&[Write::Key { root: RootName::Pages, id: page.clone(), key: "content".into(), value: old_edit }])).expect("old edit");
+    bob.pump();
+    for _ in 0..8 {
+        rig.settle();
+        notices.extend(rig.editor.live.take_notices().into_iter().map(|n| n.text));
+    }
+    assert!(notices.iter().any(|n| n == service::UPDATE_TEXT), "the editors are told: {notices:?}");
+    assert!(!rig.editor.live.editable(), "and their session ended");
 }
