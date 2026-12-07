@@ -264,7 +264,7 @@ impl BaseValue {
             baked: m
                 .get("baked")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).filter(|s| is_sha256(s)).take(MAX_BAKED).map(str::to_owned).collect())
+                .map(|a| a.iter().filter_map(Value::as_str).filter(|s| baked_entry(s)).take(MAX_BAKED).map(str::to_owned).collect())
                 .unwrap_or_default(),
         })
     }
@@ -1047,13 +1047,12 @@ impl<H: Hub> PdfLive<H> {
         self.content.base_swapped();
         // A page edit of mine the room holds but which was made on another base is superseded.
         if let Some(snap) = self.replica().map(PdfDoc::view_handle) {
-            let named = base_sha(&snap);
             let baked = base_of(&snap).map(|b| b.baked).unwrap_or_default();
             // Only an edit the step's holder did not have: one the base holds was kept (F1).
             let lost = self.content.mine.iter().any(|(id, mine)| {
                 snap.pages.get(id).is_some_and(|e| {
                     matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p)
-                        if p.sha256 == *mine && p.base != named && !baked.contains(mine))
+                        if p.sha256 == *mine && !crate::content::made_on_room_base(p.base.as_deref(), &snap) && !baked.contains(&baked_key(id, mine)))
                 })
             });
             if lost {
@@ -1189,14 +1188,24 @@ fn set_content(writes: &mut Vec<Write>, undo: &mut Vec<KeyWrite>, snap: &Snapsho
     undo.push(KeyWrite { root: RootName::Pages, id: id.to_owned(), key: CONTENT.into(), before, after: value });
 }
 
-/// The sha256 of every page content package `snap` holds (in the room or superseded).
+/// A [`BaseValue::baked`] entry: `<page id>#<package sha256>`.
+#[must_use]
+pub fn baked_key(page: &str, sha: &str) -> String {
+    format!("{page}#{sha}")
+}
+
+fn baked_entry(s: &str) -> bool {
+    s.rsplit_once('#').is_some_and(|(page, sha)| !page.is_empty() && page.len() <= crate::schema::MAX_ID_LEN && is_sha256(sha))
+}
+
+/// Every page content package `snap` holds (in the room or superseded), as [`baked_key`]s.
 #[must_use]
 pub fn packages_held(snap: &Snapshot) -> Vec<String> {
     let mut out: Vec<String> = snap
         .pages
-        .values()
-        .filter_map(|e| match crate::content::PageContent::of(e) {
-            crate::content::PageContent::Package(p) => Some(p.sha256),
+        .iter()
+        .filter_map(|(id, e)| match crate::content::PageContent::of(e) {
+            crate::content::PageContent::Package(p) => Some(baked_key(id, &p.sha256)),
             _ => None,
         })
         .collect();
@@ -1206,13 +1215,15 @@ pub fn packages_held(snap: &Snapshot) -> Vec<String> {
 }
 
 /// Whether `snap` holds a page edit from an older build made after the room took a step: a
-/// package naming no base that the step did not bake in (review O1).
+/// package naming no base (a new build always names one, the pinned file included) that the
+/// step did not bake in (review O1, round 4).
 #[must_use]
 pub fn older_edit_after_step(snap: &Snapshot) -> bool {
     let Some(b) = base_of(snap) else { return false };
-    snap.pages.iter().any(|(_, e)| {
+    snap.pages.iter().any(|(id, e)| {
         !crate::schema::deleted(e)
-            && matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p) if p.base.is_none() && !b.baked.contains(&p.sha256))
+            && matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p)
+                if p.base.is_none() && !b.baked.contains(&baked_key(id, &p.sha256)))
     })
 }
 
@@ -1310,7 +1321,7 @@ mod tests {
             rewrite: true,
             last: false,
             chain: Vec::new(),
-            baked: vec!["e".repeat(64)],
+            baked: vec![baked_key("o12.0", &"e".repeat(64))],
         };
         assert_eq!(BaseValue::of(&b.value()), Some(b.clone()));
         let chained =

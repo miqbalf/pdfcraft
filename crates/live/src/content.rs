@@ -57,8 +57,11 @@ pub const REV: &str = "rev";
 pub const SHA256: &str = "sha256";
 pub const SIZE: &str = "size";
 pub const INLINE: &str = "inline";
-/// The base file a package was made on (lane P1).
+/// The base file a package was made on (lane P1): a base's sha256, or [`PINNED`].
 pub const BASE_KEY: &str = "base";
+/// [`BASE_KEY`] of a package made on the room's pinned file. A new build always names its base,
+/// so a package naming none is an older build's (review round 4).
+pub const PINNED: &str = "pinned";
 
 /// Fetches of a blob before it is given up (then [`PdfLive::retry_loading`]).
 const FETCH_TRIES: u32 = 5;
@@ -124,6 +127,17 @@ pub fn load_failed_text(page: usize) -> String {
     format!("Page {page} couldn't be loaded from the other editors; it shows an earlier version here.")
 }
 
+/// Whether a package made on `base` (its [`BASE_KEY`]) is on the base the room names now. A
+/// package naming no base (an older build) counts as made on the pinned file.
+#[must_use]
+pub fn made_on_room_base(base: Option<&str>, snap: &Snapshot) -> bool {
+    match (base, crate::docstep::base_sha(snap)) {
+        (None | Some(PINNED), None) => true,
+        (Some(b), Some(room)) => b == room,
+        _ => false,
+    }
+}
+
 // ── the replica's content value ───────────────────────────────────────────────────────────────
 
 /// A page content package as the replica names it.
@@ -165,7 +179,7 @@ impl Package {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().and_then(b64_decode).filter(|b| b.len() as u64 == size)?),
         };
-        let base = m.get(BASE_KEY).and_then(Value::as_str).filter(|s| is_sha256(s)).map(str::to_owned);
+        let base = m.get(BASE_KEY).and_then(Value::as_str).filter(|s| is_sha256(s) || *s == PINNED).map(str::to_owned);
         Some(Package { rev, sha256, size, inline, base })
     }
 }
@@ -206,7 +220,7 @@ impl PageContent {
     #[must_use]
     pub fn in_room(entry: &Entry, snap: &Snapshot) -> PageContent {
         match PageContent::of(entry) {
-            PageContent::Package(p) if p.base != crate::docstep::base_sha(snap) => PageContent::Base,
+            PageContent::Package(p) if !made_on_room_base(p.base.as_deref(), snap) => PageContent::Base,
             c => c,
         }
     }
@@ -1014,8 +1028,14 @@ impl<H: Hub> PdfLive<H> {
                 Wire::Inline { .. } => Some(new.clone()),
                 Wire::Blob { .. } => None,
             };
-            let value =
-                Package { rev, sha256: sha.clone(), size: new.len() as u64, inline: inline.clone(), base: self.map.base_shown.clone() }.value();
+            let value = Package {
+                rev,
+                sha256: sha.clone(),
+                size: new.len() as u64,
+                inline: inline.clone(),
+                base: Some(self.map.base_shown.clone().unwrap_or_else(|| PINNED.to_owned())),
+            }
+            .value();
             self.content.mine.push_back((id.clone(), sha.clone()));
             while self.content.mine.len() > PUBLISHED_MAX {
                 self.content.mine.pop_front();

@@ -691,3 +691,41 @@ fn a_base_that_never_arrives_ends_live_editing_after_a_bound() {
     }
     assert_eq!(peers[2].live.step_ended(), Some(pdfcraft_live::docstep::BASE_FAILED_TEXT));
 }
+
+/// Round 4: a new build names the base of every page edit, the pinned file included, so an edit
+/// racing the room's first step is told apart from an older build's (which names none).
+#[test]
+fn a_page_edit_always_names_its_base() {
+    let (relay, mut peers) = step_room(2, 1);
+    peers[2].live.run_content(text_line(0, "Named")).expect("runs");
+    for _ in 0..10 {
+        settle(&mut peers, &relay);
+        if peers.iter().all(|p| !p.live.content_pending()) {
+            break;
+        }
+    }
+    let view = peers[1].live.replica().expect("replica").view().clone();
+    let page = view.page_order()[0].clone();
+    let base = view.pages[&page]["content"]["base"].as_str().map(str::to_owned);
+    assert_eq!(base.as_deref(), Some(pdfcraft_live::content::PINNED), "named even before any step");
+    // A package naming the pinned file after a step raced it; it is not an older build's edit.
+    let mut raced = view.clone();
+    let value = pdfcraft_live::BaseValue {
+        generation: 1,
+        sha256: "a".repeat(64),
+        size: 1,
+        inline: None,
+        kind: "attach".into(),
+        by: "user0".into(),
+        rewrite: false,
+        last: false,
+        chain: Vec::new(),
+        baked: Vec::new(),
+    };
+    raced.doc.insert("base".into(), [("v".to_owned(), value.value())].into_iter().collect());
+    assert!(!pdfcraft_live::docstep::older_edit_after_step(&raced), "a new build's raced edit is not an older build's");
+    if let Some(serde_json::Value::Object(c)) = raced.pages.get_mut(&page).and_then(|e| e.get_mut("content")) {
+        c.remove("base");
+    }
+    assert!(pdfcraft_live::docstep::older_edit_after_step(&raced), "one naming no base is");
+}
