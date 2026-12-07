@@ -70,6 +70,12 @@ pub const BASE_FAILED_TEXT: &str =
 /// A final step (password protection changed) ended live editing.
 pub const FINAL_TEXT: &str = "The PDF's password protection was changed, so live editing ended. Open the file again to go on.";
 
+/// Undo of a step that removed things for good (a redaction, a sanitize, Remove hidden
+/// information): such a step is not undone by design.
+pub const PURGE_NO_UNDO: &str = "This change removed things for good, so it can't be undone.";
+/// A step asked for after the room's password protection changed (live editing is ending).
+pub const AFTER_FINAL: &str = "The PDF's password protection was changed, so this change can't be made while others edit.";
+
 /// Peers, while paused: `{name}` is the holder, `{what}` comes from the kind ([`what_key`]).
 pub const PAUSED: &str = "{name} is changing {what}… Your changes continue in a moment.";
 /// Peers, once the pause is longer than [`STILL_MS`].
@@ -243,6 +249,9 @@ struct Pending {
     prepared: Option<Prepared>,
     /// Blobs still going up before the step is sent (sha256).
     uploading: Vec<String>,
+    /// The room drained: the work runs once this window's pages are up to date and no other
+    /// editor holds a page (it waits within the lease, never on stale pages).
+    drained: bool,
 }
 
 /// The whole-document step state of one window.
@@ -363,13 +372,23 @@ impl<H: Hub> PdfLive<H> {
         if let Some(why) = self.step_refusal(&edit) {
             return Err(why);
         }
+        if self.steps.current.as_ref().is_some_and(|b| b.len() > MAX_BASE_BYTES) {
+            return Err(STEP_TOO_LARGE.to_owned());
+        }
         let kind = match crate::gate::gate(&edit) {
             crate::gate::Gate::Step { kind } => kind,
             _ => kind::DOCUMENT,
         };
         self.core.step_request(kind, true);
-        self.steps.pending =
-            Some(Pending { work: Some(Work::Edit(Box::new(edit))), kind, granted: false, waiting_for: None, prepared: None, uploading: Vec::new() });
+        self.steps.pending = Some(Pending {
+            work: Some(Work::Edit(Box::new(edit))),
+            kind,
+            granted: false,
+            waiting_for: None,
+            prepared: None,
+            uploading: Vec::new(),
+            drained: false,
+        });
         Ok(())
     }
 
@@ -386,10 +405,16 @@ impl<H: Hub> PdfLive<H> {
             return;
         }
         self.follow_base(session);
+        if self.steps.ended.is_some() {
+            return;
+        }
         if self.steps.pending.is_none()
             && let Some((redo, g)) = (!self.map.doc_history.is_empty()).then(|| self.map.doc_history.remove(0))
         {
-            if self.changed_since_step() {
+            if is_purge_group(&g) {
+                // Removed for good by design: said, and the entry is not kept to try again.
+                self.map.notices.push(Notice { text: PURGE_NO_UNDO.to_owned(), restore: None });
+            } else if self.changed_since_step() {
                 self.map.undo.put_back(redo, g);
                 self.map.notices.push(Notice { text: UNDO_CONFLICT.to_owned(), restore: None });
             } else if let Some(why) = self.step_refusal(&Edit::Batch { label: "Undo".into(), edits: Vec::new() }) {
@@ -405,6 +430,7 @@ impl<H: Hub> PdfLive<H> {
                     waiting_for: None,
                     prepared: None,
                     uploading: Vec::new(),
+                    drained: false,
                 });
             }
         }
@@ -424,13 +450,7 @@ impl<H: Hub> PdfLive<H> {
                 }
                 LockAnswer::Drained { .. } => {
                     p.waiting_for = None;
-                    match self.prepare(session) {
-                        Ok(()) => {}
-                        Err(why) => {
-                            self.core.step_release(None);
-                            self.fail(session, &why);
-                        }
-                    }
+                    p.drained = true;
                 }
                 LockAnswer::Ordered { .. } => {
                     let last = self.steps.pending.take().and_then(|p| p.prepared).is_some_and(|p| p.base.last);
@@ -443,6 +463,18 @@ impl<H: Hub> PdfLive<H> {
                     let text = failure_text(why, off.as_deref());
                     self.fail(session, text);
                 }
+            }
+        }
+        // Drained: run once this window shows every page as the room has it.
+        if self.steps.pending.as_ref().is_some_and(|p| p.drained && p.prepared.is_none() && p.work.is_some()) {
+            if !self.content_settled() || self.has_other_page_holds() {
+                // Wait within the lease: the lease running out fails the step (Failed answer).
+                return;
+            }
+            if let Err(why) = self.prepare(session) {
+                self.core.step_release(None);
+                self.fail(session, &why);
+                return;
             }
         }
         // Uploads under the lock: send once they are all in.
@@ -475,6 +507,9 @@ impl<H: Hub> PdfLive<H> {
     /// The step did not happen: put the engine back, put an Undo back, and say why.
     fn fail(&mut self, session: &mut Session, why: &str) {
         let Some(p) = self.steps.pending.take() else { return };
+        for sha in &p.uploading {
+            self.content.drop_base_put(sha);
+        }
         if let Some(pr) = p.prepared {
             if let Some(before) = pr.before {
                 let _ = session.apply_remote(self.map.doc, &[RemoteScope::Full], |ed| {
@@ -498,8 +533,11 @@ impl<H: Hub> PdfLive<H> {
         if self.map.signed || session.get(self.map.doc).is_some_and(pdfcraft_engine::Document::is_signed) {
             return Err(SIGNED_TEXT.to_owned());
         }
-        if self.content_pending() || self.has_other_page_holds() {
+        if self.content_pending() {
             return Err(PAGE_HELD.to_owned());
+        }
+        if self.replica().and_then(|r| base_of(r.view())).is_some_and(|b| b.last) {
+            return Err(AFTER_FINAL.to_owned());
         }
         let Some(p) = self.steps.pending.as_mut() else { return Ok(()) };
         let kind = p.kind;
@@ -551,6 +589,13 @@ impl<H: Hub> PdfLive<H> {
         !same_but_rects(then, now)
     }
 
+    /// Whether this engine shows every page as the room has it: every package installed, none
+    /// loading (C1: a step never runs on stale pages).
+    fn content_settled(&self) -> bool {
+        let Some(snap) = self.replica().map(PdfDoc::view) else { return false };
+        self.content.packages_installed(snap)
+    }
+
     fn has_other_page_holds(&self) -> bool {
         self.replica().is_some_and(|r| r.view().pages.keys().any(|id| self.page_busy(id).is_some()))
     }
@@ -572,7 +617,6 @@ impl<H: Hub> PdfLive<H> {
     fn prepare_edit(&mut self, session: &mut Session, edit: Edit, kind: &'static str) -> Result<Prepared, String> {
         let doc = self.map.doc;
         let before = session.live_cos(doc).ok_or_else(|| STEP_FAILED.to_owned())?.clone();
-        let last = is_final(&edit);
         // The step's edit is not a free edit: the observer must not hear of it.
         session.set_edit_observer(doc, None);
         let ran = session.apply(doc, edit.clone());
@@ -580,6 +624,23 @@ impl<H: Hub> PdfLive<H> {
         if let Err(e) = ran {
             return Err(e.to_string());
         }
+        // From here on the engine holds the edit: any failure puts it back, so a change nobody
+        // else has never stays here (nor rides along with a later step).
+        match self.prepare_ran(session, &edit, kind, before.clone()) {
+            Ok(p) => Ok(p),
+            Err(why) => {
+                let _ = session.apply_remote(doc, &[RemoteScope::Full], |ed| {
+                    *ed.cos_mut() = before;
+                    Ok(())
+                });
+                Err(why)
+            }
+        }
+    }
+
+    fn prepare_ran(&mut self, session: &mut Session, edit: &Edit, kind: &'static str, before: Document) -> Result<Prepared, String> {
+        let doc = self.map.doc;
+        let last = is_final(edit);
         let after = session.live_cos(doc).ok_or_else(|| STEP_FAILED.to_owned())?.clone();
         let snap = self.replica().map(|r| r.view().clone()).unwrap_or_default();
         let base_before = snap.doc.get(BASE).and_then(|e| e.get(VALUE)).cloned().unwrap_or(Value::Null);
@@ -601,7 +662,7 @@ impl<H: Hub> PdfLive<H> {
         stamp(&mut stamped, &p.mints);
         let current = self.steps.current.clone().ok_or_else(|| STEP_FAILED.to_owned())?;
         let bytes = Arc::new(new_base(&current, &stamped)?);
-        let purge = purges(kind);
+        let purge = purges(kind) || crate::gate::purges_edit(edit);
         let base = self.base_value(&bytes, kind, purge, false);
         let writes = p.writes;
         let mut undo = p.undo;
@@ -629,6 +690,10 @@ impl<H: Hub> PdfLive<H> {
         }
         writes.push(Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() });
         undo.push(KeyWrite { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), before: base_before, after: base.value() });
+        if purge {
+            // Removed for good: Undo says so and does nothing (`is_purge_group`).
+            undo.push(KeyWrite { root: RootName::Doc, id: PURGED.into(), key: VALUE.into(), before: Value::Null, after: Value::Bool(true) });
+        }
         Ok(Prepared { writes, undo: Group { writes: undo, label: Some(edit.label()) }, base, bytes, before: Some(before), history: None, packages })
     }
 
@@ -749,9 +814,13 @@ impl<H: Hub> PdfLive<H> {
         };
         let Some(bytes) = bytes else {
             let Some(b) = want else { return };
-            if self.content.blob_failed(&b.sha256) || !self.content.has_blobs() {
+            if !self.content.has_blobs() {
                 self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
                 return;
+            }
+            // A failed fetch is tried again (with the packages' backoff); edits wait meanwhile.
+            if self.content.blob_failed(&b.sha256) {
+                self.content.retry_blob(&b.sha256);
             }
             let now = self.now();
             self.content.want_blob(&b.sha256, now);
@@ -781,6 +850,7 @@ impl<H: Hub> PdfLive<H> {
         }
         self.content.keep_blob(&sha, bytes.clone());
         self.content.base_swapped();
+        self.map.undo.content_stale(|g| crate::content::is_content_group(g) && !is_doc_group(g));
         self.steps.current = Some(bytes);
         let named = self.replica().and_then(|r| base_sha(r.view()));
         self.map.base_shown = if pinned && named.is_none() { None } else { Some(sha) };
@@ -814,9 +884,16 @@ fn same_but_rects(a: &Snapshot, b: &Snapshot) -> bool {
 /// new content package; pages `before` held live by the same id are compared by package.
 fn changed_pages(before: &Document, after: &Document, snap: &Snapshot) -> Vec<(String, Vec<u8>)> {
     let old: std::collections::HashMap<String, pdfcraft_cos::ObjRef> = crate::read::page_refs(before).into_iter().map(|(r, id)| (id, r)).collect();
+    let changed = changed_objects(before, after);
     let mut out = Vec::new();
+    if changed.is_empty() {
+        return out;
+    }
     for (r, id) in crate::read::page_refs(after) {
         if snap.is_deleted(RootName::Pages, &id) {
+            continue;
+        }
+        if old.contains_key(&id) && !reaches(after, r, &changed) {
             continue;
         }
         let Ok(now) = pagepack::package(after, r) else { continue };
@@ -826,6 +903,64 @@ fn changed_pages(before: &Document, after: &Document, snap: &Snapshot) -> Vec<(S
         }
     }
     out
+}
+
+/// The object numbers whose value differs between `before` and `after`.
+fn changed_objects(before: &Document, after: &Document) -> std::collections::HashSet<u32> {
+    let mut nums = before.modified_objects();
+    nums.extend(after.modified_objects());
+    nums.sort_unstable();
+    nums.dedup();
+    nums.into_iter()
+        .filter(|&n| {
+            let r = pdfcraft_cos::ObjRef::new(n, after.generation(n));
+            let (a, b) = (before.get(r), after.get(r));
+            !Arc::ptr_eq(&a, &b) && a != b
+        })
+        .collect()
+}
+
+/// Whether page `page` or what it draws with (contents, resources, fonts, images, forms; not its
+/// parent or annotations) is among `changed`. Out of budget counts as yes.
+fn reaches(doc: &Document, page: pdfcraft_cos::ObjRef, changed: &std::collections::HashSet<u32>) -> bool {
+    use pdfcraft_cos::Object;
+    let mut budget = 100_000usize;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![page];
+    while let Some(r) = pending.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        if changed.contains(&r.num) {
+            return true;
+        }
+        let object = doc.get(r);
+        let skip: &[&[u8]] = if r == page { &[b"Parent", b"Annots", b"B", b"StructParents"] } else { &[b"Parent", b"P"] };
+        let mut stack: Vec<(&Object, usize)> = vec![(&object, 0)];
+        while let Some((o, depth)) = stack.pop() {
+            budget = match budget.checked_sub(1) {
+                Some(b) => b,
+                None => return true,
+            };
+            if depth > 32 {
+                return true;
+            }
+            match o {
+                Object::Ref(x) => pending.push(*x),
+                Object::Array(v) => stack.extend(v.iter().map(|x| (x, depth + 1))),
+                _ => {
+                    if let Some(d) = o.as_dict() {
+                        for (k, v) in d.iter() {
+                            if depth > 0 || !skip.contains(&k.as_slice()) {
+                                stack.push((v, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Write page `id`'s `content` as `value`: into the step's new entry for it, else as a key.
@@ -861,21 +996,37 @@ fn chunks(writes: &[Write]) -> Vec<Vec<Write>> {
     out
 }
 
-/// What a purging step tombstoned is purged, its text cleared.
+/// What a purging step tombstoned is purged, and so is everything already tombstoned (a comment
+/// deleted before a redaction must not come back after it): text cleared, never landed, never
+/// restored, never undone.
 fn purge_writes(writes: &mut Vec<Write>, snap: &Snapshot) {
-    let mut extra = Vec::new();
+    let mut gone: std::collections::BTreeSet<(RootName, String)> = std::collections::BTreeSet::new();
     for w in writes.iter() {
         if let Write::Key { root, id, key, value } = w
             && key == DEL
             && value.as_bool() == Some(true)
         {
-            extra.push(Write::Key { root: *root, id: id.clone(), key: PURGED.into(), value: Value::Bool(true) });
-            if *root == RootName::Annots && snap.annots.get(id).is_some_and(|e| e.contains_key(CONTENTS)) {
-                extra.push(Write::Key { root: *root, id: id.clone(), key: CONTENTS.into(), value: Value::from("") });
+            gone.insert((*root, id.clone()));
+        }
+    }
+    for root in [RootName::Pages, RootName::Annots, RootName::Forms, RootName::Outline] {
+        for (id, e) in snap.root(root) {
+            if crate::schema::deleted(e) && !crate::schema::purged(e) {
+                gone.insert((root, id.clone()));
             }
         }
     }
-    writes.extend(extra);
+    for (root, id) in gone {
+        writes.push(Write::Key { root, id: id.clone(), key: PURGED.into(), value: Value::Bool(true) });
+        if root == RootName::Annots && snap.annots.get(&id).is_some_and(|e| e.contains_key(CONTENTS)) {
+            writes.push(Write::Key { root, id, key: CONTENTS.into(), value: Value::from("") });
+        }
+    }
+}
+
+/// Whether an undo group is a step that removed things for good.
+pub(crate) fn is_purge_group(g: &Group) -> bool {
+    g.writes.iter().any(|w| w.root == RootName::Doc && w.id == PURGED)
 }
 
 /// Today's refusal of a whole-document edit, for a room where steps are off (design 6.3).

@@ -285,3 +285,169 @@ fn protection_ends_live_editing_and_the_password_never_enters_the_room() {
     assert!(!state.windows(secret.len()).any(|w| w == secret.as_bytes()), "not in the room's state");
     assert!(!store.any_contains(secret.as_bytes()), "not in the blob store");
 }
+
+// ── fix round 1 (review P1) ─────────────────────────────────────────────────────────────────
+
+fn text_line(page: usize, text: &str) -> Edit {
+    Edit::EditTextLine { page, line: 0, text: text.into() }
+}
+
+/// The text page `page` shows, from the peer's working file.
+fn page_text(p: &Peer, page: usize) -> String {
+    let bytes = p.session.save_bytes(p.doc).expect("saves");
+    let mut r = pdfcraft_render::PageRenderer::new(bytes, pdfcraft_render::RenderConfig::default());
+    let out = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, ..Default::default() });
+    out.text.map(|t| t.plain_text()).unwrap_or_default()
+}
+
+/// C1: another editor's page edit that reaches this window in the same pump as the drain is on
+/// the page before the step runs, and survives a step that rewrites that page.
+#[test]
+fn a_step_never_runs_on_stale_pages() {
+    let (relay, mut peers) = step_room(2, 1);
+    assert!(peers[1].apply(Edit::SetFieldValue { name: "name".into(), value: pdfcraft_engine::FieldValue::Text("Ann".into()) }));
+    settle(&mut peers, &relay);
+    // Alice asks; Bob edits page 1 meanwhile and is answered before Alice pumps again, so
+    // Bob's edit and Alice's drain reach her together.
+    peers[1].live.run_step(Edit::Flatten { comments: false, fields: true }).expect("step");
+    peers[2].live.run_content(text_line(0, "BobWasHere")).expect("runs");
+    for _ in 0..30 {
+        peers[2].pump();
+        peers[0].pump();
+    }
+    for _ in 0..20 {
+        settle(&mut peers, &relay);
+        if peers.iter().all(|p| !p.live.content_pending()) {
+            break;
+        }
+    }
+    settle(&mut peers, &relay);
+    assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "the step ran");
+    for p in &peers[1..] {
+        let t = page_text(p, 0);
+        assert!(t.contains("BobWasHere") && t.contains("Ann"), "Bob's edit and the step both stand: {t:?} {:?}", p.notices);
+    }
+}
+
+/// I1: a step that removed things for good is not undone, and the person is told so.
+#[test]
+fn undo_of_a_purging_step_is_refused_with_why() {
+    let (relay, mut peers) = step_room(2, 1);
+    assert!(peers[2].apply(note(0, 20.0, "keep me")));
+    settle(&mut peers, &relay);
+    peers[1].live.run_step(Edit::RemoveHidden { which: vec![Hidden::Comments] }).expect("step");
+    settle(&mut peers, &relay);
+    let base = bytes_of(&peers[2]);
+    let _ = peers[1].undo();
+    settle(&mut peers, &relay);
+    assert!(peers[1].told(pdfcraft_live::docstep::PURGE_NO_UNDO), "{:?}", peers[1].notices);
+    assert_eq!(bytes_of(&peers[2]), base, "nothing moved");
+    assert_eq!(peers[2].annots_on(0), 0, "no half undo");
+}
+
+/// I2: a comment deleted before a purging step stays gone: its author's Undo and Restore are
+/// refused with why.
+#[test]
+fn nothing_deleted_before_a_purge_comes_back() {
+    let (relay, mut peers) = step_room(2, 1);
+    assert!(peers[2].apply(note(0, 20.0, "secret")));
+    settle(&mut peers, &relay);
+    let id = shown(&peers[2])
+        .annots
+        .keys()
+        .find(|k| shown(&peers[2]).annots[*k].get("sub").and_then(|s| s.as_str()) != Some("Widget"))
+        .cloned()
+        .expect("the comment");
+    assert!(peers[2].apply(Edit::DeleteAnnotation { page: 0, index: 1 }) || peers[2].apply(Edit::DeleteAnnotation { page: 0, index: 0 }));
+    settle(&mut peers, &relay);
+    assert_eq!(peers[2].annots_on(0), 0);
+    // One comment still on the page, so the step has something to remove.
+    assert!(peers[1].apply(note(0, 60.0, "visible")));
+    settle(&mut peers, &relay);
+    peers[1].live.run_step(Edit::RemoveHidden { which: vec![Hidden::Comments] }).expect("step");
+    settle(&mut peers, &relay);
+    assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "the step ran: {:?}", peers[1].notices);
+    assert_eq!(peers[2].annots_on(0), 0);
+    let _ = peers[2].undo();
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].annots_on(0), 0, "Undo does not bring it back");
+    assert_eq!(peers[2].annots_on(0), 0);
+    peers[2].live.restore(pdfcraft_live::Tomb { root: pdfcraft_live::RootName::Annots, id: id.clone() });
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].annots_on(0), 0, "Restore does not either");
+    assert!(peers[2].told(pdfcraft_live::tomb::PURGED_TEXT), "{:?}", peers[2].notices);
+    let e = peers[1].live.replica().expect("replica").view().annots.get(&id).cloned().expect("entry");
+    assert_eq!(e.get("contents").and_then(|v| v.as_str()), Some(""), "its text is gone from the room");
+}
+
+/// A one-page file whose page holds a note with more text than live editing carries.
+fn long_note_pdf() -> Vec<u8> {
+    let text = "x".repeat(2 * 1024 * 1024);
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".to_owned(),
+        format!("<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents ({text}) >>"),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// I3: a step that fails after the command ran on this window leaves it on the shared state,
+/// and a later step does not carry the failed change along.
+#[test]
+fn a_failed_step_puts_the_holder_back() {
+    let (relay, mut peers) = step_room(2, 1);
+    let insert =
+        Edit::InsertPagesFrom { name: "long.pdf".into(), bytes: Arc::new(long_note_pdf()), pages: None, at: 1, field_conflicts: Default::default() };
+    peers[1].live.run_step(insert).expect("asks");
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].page_count(), 1, "the failed insert is not kept here");
+    assert!(!peers[1].notices.is_empty(), "and the person is told");
+    peers[1].live.run_step(attach("real.bin", 10)).expect("step");
+    settle(&mut peers, &relay);
+    assert_eq!(peers[2].page_count(), 1, "a later step does not carry it along");
+    assert!(bytes_of(&peers[2]).windows(8).any(|w| w == b"real.bin"));
+}
+
+/// I3: a step the room refuses after it was sent leaves this window on the shared state.
+#[test]
+fn a_refused_step_puts_the_holder_back() {
+    let (relay, mut peers) = step_room(2, 1);
+    let shared = bytes_of(&peers[2]);
+    relay.refuse_next_step_op("fenced");
+    peers[1].live.run_step(attach("ghost.bin", 10)).expect("step");
+    settle(&mut peers, &relay);
+    assert!(!bytes_of(&peers[1]).windows(9).any(|w| w == b"ghost.bin"), "the refused change is not kept here");
+    assert_eq!(bytes_of(&peers[2]), shared);
+}
+
+/// I6: a page edit made before a step can no longer be undone to "the page as in the file": its
+/// Undo is skipped with the usual notice, never silently does nothing.
+#[test]
+fn a_page_undo_across_a_step_says_it_was_skipped() {
+    let (relay, mut peers) = step_room(2, 1);
+    peers[2].live.run_content(text_line(0, "Edited")).expect("runs");
+    for _ in 0..10 {
+        settle(&mut peers, &relay);
+    }
+    peers[1].live.run_step(attach("a.bin", 10)).expect("step");
+    settle(&mut peers, &relay);
+    let _ = peers[2].undo();
+    for _ in 0..10 {
+        settle(&mut peers, &relay);
+    }
+    assert!(peers[2].told(&pdfcraft_live::content::content_undo_skipped_text(1)), "{:?}", peers[2].notices);
+    assert!(page_text(&peers[1], 0).contains("Edited"));
+}

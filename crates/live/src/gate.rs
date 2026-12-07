@@ -108,3 +108,13 @@ pub fn is_final(edit: &Edit) -> bool {
         _ => false,
     }
 }
+
+/// Whether any part of `edit` removes things for good (a redaction, a whole-file transform):
+/// such a step purges and makes the saved file be written whole, whatever its kind says.
+#[must_use]
+pub fn purges_edit(edit: &Edit) -> bool {
+    match edit {
+        Edit::Batch { edits, .. } => edits.iter().any(purges_edit),
+        e => matches!(live_scope(e), LiveClass::Refused(LiveRefusal::Redaction | LiveRefusal::WholeFile)),
+    }
+}

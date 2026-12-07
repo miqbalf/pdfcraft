@@ -116,7 +116,7 @@ impl Tombs {
             // with nothing to bring back.
             if crate::schema::purged(e) {
                 if self.recent.contains(&t) {
-                    out.push(Notice { text: purged_text(&name), restore: None });
+                    out.push(Notice { text: PURGED_TEXT.to_owned(), restore: None });
                     self.told.insert(t);
                 }
                 continue;
@@ -157,11 +157,9 @@ impl Tombs {
     }
 }
 
-/// Something this editor worked on was removed for good by `name`'s whole-document step.
-#[must_use]
-pub fn purged_text(name: &str) -> String {
-    format!("{name} removed this for good, so it can't be brought back.")
-}
+/// Something was removed for good by a whole-document step (a redaction, a sanitize): it is
+/// never restored or undone.
+pub const PURGED_TEXT: &str = "This was removed for good, so it can't be brought back.";
 
 /// The writes that bring `t` back, with their undo record; none when it is not deleted.
 #[must_use]

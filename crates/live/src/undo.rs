@@ -18,6 +18,9 @@ pub const UNDO_SKIPPED_TEXT: &str = "Someone else changed part of this since, so
 /// What the Edit menu calls a step with no label of its own.
 pub const FALLBACK_LABEL: &str = "Live change";
 
+/// What a content write of an undo step holds once the base moved (never a real value).
+const STALE: &str = "\u{0}stale";
+
 /// The most groups kept for Undo.
 const MAX_GROUPS: usize = 200;
 
@@ -99,6 +102,17 @@ impl UndoLog {
     /// Put `g`, taken with [`Self::take`] but not run (a step that was refused), back where it was.
     pub(crate) fn put_back(&mut self, redo: bool, g: Group) {
         if redo { self.redo.push(g) } else { self.undo.push(g) }
+    }
+
+    /// After the room moved to another base file, page content steps can no longer put "the
+    /// page as in the file" back (the file now holds every package): their content writes are
+    /// marked so Undo and Redo skip them with the usual notice instead of doing nothing.
+    pub(crate) fn content_stale(&mut self, is_content: impl Fn(&Group) -> bool) {
+        for g in self.undo.iter_mut().chain(self.redo.iter_mut()).filter(|g| is_content(g)) {
+            for w in g.writes.iter_mut().filter(|w| w.root == crate::schema::RootName::Pages && w.key == crate::schema::CONTENT) {
+                w.after = Value::from(STALE);
+            }
+        }
     }
 
     pub fn clear(&mut self) {

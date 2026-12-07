@@ -403,6 +403,31 @@ impl ContentState {
         Some(done)
     }
 
+    /// Stop uploading a base or package of a step that failed.
+    pub(crate) fn drop_base_put(&mut self, sha: &str) {
+        self.base_puts.remove(sha);
+    }
+
+    /// Try a given-up fetch again, from the first backoff.
+    pub(crate) fn retry_blob(&mut self, sha: &str) {
+        if let Some(f) = self.fetches.get_mut(sha) {
+            f.failed = false;
+            f.tries = 0;
+        }
+    }
+
+    /// Whether every live page's package in `snap` is installed in this engine, none loading.
+    pub(crate) fn packages_installed(&self, snap: &Snapshot) -> bool {
+        self.loading.is_empty()
+            && snap.pages.iter().all(|(id, e)| {
+                deleted(e)
+                    || match PageContent::of(e) {
+                        PageContent::Package(p) => self.installed.get(id) == Some(&p.sha256),
+                        _ => true,
+                    }
+            })
+    }
+
     /// Whether this window can reach the blob store.
     pub(crate) fn has_blobs(&self) -> bool {
         self.blobs.is_some()
@@ -652,9 +677,13 @@ impl<H: Hub> PdfLive<H> {
     /// Lane PO's part of a frame, after the link's pump.
     pub(crate) fn content_step(&mut self, session: &mut Session) {
         let now = self.now();
-        // While another editor's step runs, or this window swaps to a new base, no content edit
-        // starts and nothing is installed on the old pages; blobs still come and go (lane P1).
-        if self.core.paused().is_some() || self.base_loading() {
+        // While another editor's step runs, no new content edit starts (one already asking for
+        // or holding its locks finishes, so the step's holder, which waits for page holds and
+        // installs, never runs on stale pages); while this window swaps to a new base nothing is
+        // installed on the old pages. Blobs still come and go (lane P1).
+        let in_flight =
+            self.content.job.as_ref().is_some_and(|j| j.ids.iter().any(|id| self.content.locks.get(id).is_some_and(|l| l.asked || l.held)));
+        if (self.core.paused().is_some() && !in_flight) || self.base_loading() {
             self.lock_events(now);
             self.blob_answers(session, now);
             self.send_requests(now);

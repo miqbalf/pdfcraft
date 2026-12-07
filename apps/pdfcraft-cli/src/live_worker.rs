@@ -378,6 +378,11 @@ pub struct PdfWorkerDoc<H: Hub> {
     last: Mutex<Saved>,
     /// The last save wrote every page's content (none was held back).
     complete: AtomicBool,
+    /// A final step's file was written: the editors' sessions end (told again to anyone who
+    /// joins after), and nothing later is written.
+    final_written: AtomicBool,
+    /// Editors in the room when the end was last told.
+    told_end: usize,
 }
 
 /// What the room is seen as holding: the newest shared state read, and that state with each page
@@ -493,6 +498,8 @@ impl DocumentService for PdfService {
             view: View { key: (0, 0), latest: seed.clone(), shown: seed, missing: Vec::new(), told: BTreeSet::new() },
             last: Mutex::new(Saved { plan, bytes: base }),
             complete: AtomicBool::new(true),
+            final_written: AtomicBool::new(false),
+            told_end: 0,
         })
     }
 
@@ -650,6 +657,28 @@ fn append(prev: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Res
     Ok(bytes)
 }
 
+/// The editors' text when a final step (protection changed) ends the room.
+pub const FINAL_TEXT: &str = pdfcraft_live::docstep::FINAL_TEXT;
+
+/// Whether a final step's file may be written as the file: a PDF that either needs its new
+/// password (nothing more can be checked without it) or opens and carries no signature.
+fn final_allowed(bytes: &Arc<Vec<u8>>) -> bool {
+    if !bytes.starts_with(b"%PDF-") {
+        return false;
+    }
+    match pdfcraft_render::inspect(bytes.clone(), None) {
+        Err(pdfcraft_render::OpenError::NeedsPassword | pdfcraft_render::OpenError::WrongPassword) => true,
+        Err(_) => false,
+        Ok(_) => {
+            pdfcraft_live::docstep::base_allowed(bytes) || {
+                let mut s = Session::new();
+                s.set_javascript(false);
+                s.open("final.pdf", None, bytes.clone(), None).is_ok_and(|id| s.get(id).is_some_and(|d| !d.is_signed()))
+            }
+        }
+    }
+}
+
 /// `want` laid over the base `base` and written whole (no earlier revision kept), through the
 /// engine's own full save; the bytes are checked to open again.
 fn rewrite(base: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Result<Arc<Vec<u8>>, String> {
@@ -681,7 +710,21 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
     fn pump(&mut self) -> usize {
         let peers = self.live.pump(&mut self.session);
         self.refresh();
-        peers.iter().filter(|p| uid_of(&p.id) != SERVICE_UID).count()
+        let editors = peers.iter().filter(|p| uid_of(&p.id) != SERVICE_UID).count();
+        // After a final step: end every editor's session, and again whenever someone joins (an
+        // older build that ignores the base would otherwise edit into a file no longer written).
+        if self.final_written.load(Ordering::SeqCst) && editors > 0 && editors != self.told_end {
+            for (kind, key) in [(NOTICE_KIND, "text"), (ENDED_KIND, "reason")] {
+                let msg = craft_collab::ClientMsg::Ephemeral { doc: self.doc_id.clone(), kind: kind.to_owned(), payload: json!({ key: FINAL_TEXT }) };
+                if let Err(e) = self.live.core_mut().hub_mut().send(msg) {
+                    log::warn!("live-worker: doc:{}: the end of the session did not go out: {e}", self.room);
+                }
+            }
+            self.told_end = editors;
+        } else if editors == 0 {
+            self.told_end = 0;
+        }
+        editors
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
@@ -709,6 +752,24 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         let (mut plan, needed) = plan_of(&snap);
         let missing = blobs.ensure(&self.room, &needed, true);
         self.complete.store(missing.is_empty(), Ordering::SeqCst);
+        // A final step's file is the room's last word: nothing after it is written (a later base
+        // can never take the protection away).
+        let last_final = lock(&self.last).plan.base.as_ref().is_some_and(|b| b.last);
+        if last_final {
+            if plan.base.as_ref().is_none_or(|b| !b.last) || plan.base != lock(&self.last).plan.base {
+                log::warn!("live-worker: doc:{}: a change after the protection changed is not written", self.room);
+            }
+            return Ok(lock(&self.last).bytes.to_vec());
+        }
+        // The room's base is not here yet (the blob store did not answer): nothing new is
+        // written, the file keeps its last good save, and the fetch is tried again with backoff.
+        if let Some(b) = &plan.base
+            && missing.contains(&b.sha256)
+        {
+            log::warn!("live-worker: doc:{}: the room's base file is not here yet; the file keeps its last save", self.room);
+            self.complete.store(false, Ordering::SeqCst);
+            return Ok(lock(&self.last).bytes.to_vec());
+        }
         if !missing.is_empty() {
             let waiting = pages_missing(&plan.installs, &missing);
             log::warn!(
@@ -730,8 +791,12 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         let base = self.base_bytes(&plan, &blobs)?;
         // A final step (protection changed): its file is written as it is.
         if plan.base.as_ref().is_some_and(|b| b.last) {
-            log::info!("live-worker: doc:{}: the protection changed; the file is written as the step made it", self.room);
+            if !final_allowed(&base) {
+                return Err("the protected file the room names is not a PDF this service writes".into());
+            }
+            log::info!("live-worker: doc:{}: the protection changed; the file is written as the step made it, then the room ends", self.room);
             *last = Saved { plan, bytes: base.clone() };
+            self.final_written.store(true, Ordering::SeqCst);
             return Ok(base.to_vec());
         }
         let want = self.landed(&plan, &blobs, &base)?;

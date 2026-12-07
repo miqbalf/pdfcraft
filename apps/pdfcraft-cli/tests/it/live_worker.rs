@@ -965,3 +965,52 @@ fn the_service_names_the_schema_and_saves_steps() {
     assert!(s.schema().starts_with("pdfcraft/1_"));
     assert!(s.saves_steps());
 }
+
+/// `state` with the room moved to base file `bytes` named by sha only (it travels as a blob).
+fn with_blob_base(state: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let base = pdfcraft_live::BaseValue {
+        generation: 1,
+        sha256: pagepack::sha256_hex(bytes),
+        size: bytes.len() as u64,
+        inline: None,
+        kind: "attach".into(),
+        by: "bob".into(),
+        rewrite: false,
+        last: false,
+    };
+    let mut d = PdfDoc::from_state(state).expect("state");
+    d.set_client(77).expect("space");
+    d.write(&[Write::Key { root: RootName::Doc, id: "base".into(), key: "v".into(), value: base.value() }]).expect("write");
+    d.state()
+}
+
+/// I4: a base the blob store did not hand over yet keeps the last good file, is not an error
+/// (which would end the room), and is written once it arrives.
+#[test]
+fn a_missing_base_keeps_the_last_save_and_is_tried_again() {
+    let blobs = Arc::new(FakeBlobs::default());
+    let mut rig = Rig::new(base(1), blobs.clone());
+    let moved = pages_pdf(1, "Moved", "");
+    blobs.put(&moved);
+    blobs.fail.store(1, Ordering::SeqCst);
+    let state = with_blob_base(&rig.checkpoint(), &moved);
+    let before = rig.base.clone();
+    let first = rig.worker.save(&state, NAME).expect("not an error: the room goes on");
+    assert_eq!(first, before, "the file keeps its last save");
+    assert!(!rig.worker.last_save_complete());
+    let second = rig.worker.save(&state, NAME).expect("saves");
+    assert!(second.starts_with(&moved), "written once the base is here");
+    assert!(rig.worker.last_save_complete());
+}
+
+/// I5: after a final step nothing later is written: a later base can never take the
+/// protection away.
+#[test]
+fn nothing_is_written_after_a_final_step() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let protected_file = protected();
+    let state = with_base(&rig.checkpoint(), &protected_file, true, true);
+    assert_eq!(rig.save(&state), protected_file);
+    let later = with_base(&rig.checkpoint(), &pages_pdf(1, "Open", ""), false, false);
+    assert_eq!(rig.save(&later), protected_file, "the protected file stays the file");
+}

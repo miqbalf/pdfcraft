@@ -190,8 +190,10 @@ impl<H: Hub> PdfLive<H> {
         for p in &peers {
             self.map.tombs.names.insert(craft_live::uid_of(&p.id).to_owned(), p.display.clone());
         }
-        self.doc_step(session);
+        // Page content first: a step drained in this pump runs on every page as the room has
+        // it (C1).
         self.content_step(session);
+        self.doc_step(session);
         self.refresh_hook(session);
         peers
     }

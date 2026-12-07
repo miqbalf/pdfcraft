@@ -264,6 +264,16 @@ impl PdfApp<'_> {
 
     fn history(&mut self, replica: &mut PdfDoc, redo: bool, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
         let Some(g) = self.map.undo.take(redo) else { return Ok(()) };
+        // An Undo of a whole-document step is still on its way: the next one waits for it.
+        if !self.map.doc_history.is_empty() {
+            self.map.undo.put_back(redo, g);
+            return Ok(());
+        }
+        // Nothing removed for good comes back.
+        let snap = replica.view();
+        if g.writes.iter().any(|w| snap.root(w.root).get(&w.id).is_some_and(crate::schema::purged)) {
+            self.map.notices.push(Notice { text: crate::tomb::PURGED_TEXT.to_owned(), restore: None });
+        }
         // A whole-document step is undone as a step of its own, from the pump (lane P1).
         if crate::docstep::is_doc_group(&g) {
             self.map.doc_history.push((redo, g));
@@ -285,6 +295,10 @@ impl PdfApp<'_> {
     }
 
     fn restore(&mut self, replica: &mut PdfDoc, t: &Tomb, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
+        if replica.view().root(t.root).get(&t.id).is_some_and(crate::schema::purged) {
+            self.map.notices.push(Notice { text: crate::tomb::PURGED_TEXT.to_owned(), restore: None });
+            return Ok(());
+        }
         let pairs = restore_writes(replica.view(), t);
         let (writes, undo): (Vec<Write>, Vec<KeyWrite>) = pairs.into_iter().unzip();
         self.write_group(
