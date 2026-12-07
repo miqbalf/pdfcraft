@@ -15,6 +15,8 @@
 //! "outline" YMap  bookmark id -> YMap: "parent" ("" at the top), "pos", "del", "delBy", "title",
 //!                 "style" {bold, italic}, "color", "open", "dest" {page, view} | null
 //! "info"    YMap  document-information key -> YMap: "v" (text, null when removed)
+//! "doc"     YMap  "base" -> YMap: "v" (the room's current base file, [`crate::docstep::BaseValue`];
+//!                 absent: the pinned file). Written only by a whole-document step (lane P1).
 //! ```
 //!
 //! Every value is JSON (`craft_collab::replica::to_any`). Entries are never removed: a deleted
@@ -33,6 +35,12 @@ pub const FIELDS: &str = "fields";
 pub const FORMS: &str = "forms";
 pub const OUTLINE: &str = "outline";
 pub const INFO: &str = "info";
+pub const DOC: &str = "doc";
+/// The `doc` entry naming the room's current base file.
+pub const BASE: &str = "base";
+/// A tombstone a whole-document step wrote for something it removed for good (a redaction, a
+/// sanitize): never shown again, never restored.
+pub const PURGED: &str = "purged";
 
 pub const POS: &str = "pos";
 pub const DEL: &str = "del";
@@ -92,14 +100,15 @@ pub const FRAME: usize = 1024 * 1024;
 /// What one update may fill on the wire: the frame less a margin.
 pub const WIRE_LIMIT: usize = FRAME - FRAME / 16;
 
-/// The relay's schema string for this build: `pdfcraft/1_<build>`. `<build>` is the compile-time
+/// The relay's schema string for this build: `pdfcraft/2_<build>` (version 2 adds the `doc` root,
+/// so no `pdfcraft/1` build, which would not follow a base swap, joins a room that may hold one). `<build>` is the compile-time
 /// `PDFCRAFT_LIVE_BUILD` (ASCII letters and digits, at most 40), else the crate version, so a room
 /// never mixes builds.
 #[must_use]
 pub fn schema() -> String {
     let build: String = option_env!("PDFCRAFT_LIVE_BUILD").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(40).collect();
     let build = if build.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { build };
-    format!("pdfcraft/1_{build}")
+    format!("pdfcraft/2_{build}")
 }
 
 /// A live id: `(space << 32) | n` in lowercase hex.
@@ -126,11 +135,13 @@ pub enum RootName {
     Forms,
     Outline,
     Info,
+    Doc,
 }
 
 impl RootName {
     /// Every root, in the order the seed writes them.
-    pub const ALL: [RootName; 6] = [RootName::Pages, RootName::Annots, RootName::Fields, RootName::Forms, RootName::Outline, RootName::Info];
+    pub const ALL: [RootName; 7] =
+        [RootName::Pages, RootName::Annots, RootName::Fields, RootName::Forms, RootName::Outline, RootName::Info, RootName::Doc];
 
     /// The root's name in the yrs document.
     #[must_use]
@@ -142,6 +153,7 @@ impl RootName {
             RootName::Forms => FORMS,
             RootName::Outline => OUTLINE,
             RootName::Info => INFO,
+            RootName::Doc => DOC,
         }
     }
 
@@ -166,6 +178,8 @@ pub struct Snapshot {
     pub forms: Root,
     pub outline: Root,
     pub info: Root,
+    /// The room's base file ([`DOC`]); always empty when read from a file.
+    pub doc: Root,
     /// Annotations of the file read could not take (too large, or not well formed), by id: left
     /// out of the roots. Empty in a replica's snapshot.
     pub unread: Vec<String>,
@@ -181,6 +195,7 @@ impl Snapshot {
             RootName::Forms => &self.forms,
             RootName::Outline => &self.outline,
             RootName::Info => &self.info,
+            RootName::Doc => &self.doc,
         }
     }
 
@@ -192,6 +207,7 @@ impl Snapshot {
             RootName::Forms => &mut self.forms,
             RootName::Outline => &mut self.outline,
             RootName::Info => &mut self.info,
+            RootName::Doc => &mut self.doc,
         }
     }
 
@@ -219,10 +235,17 @@ impl Snapshot {
     }
 }
 
-/// Whether an entry is a tombstone.
+/// Whether an entry is a tombstone. A purged entry ([`PURGED`]) is one for good, whatever `del`
+/// says later.
 #[must_use]
 pub fn deleted(e: &Entry) -> bool {
-    e.get(DEL).and_then(Value::as_bool).unwrap_or(false)
+    e.get(DEL).and_then(Value::as_bool).unwrap_or(false) || purged(e)
+}
+
+/// Whether a whole-document step removed this entry for good.
+#[must_use]
+pub fn purged(e: &Entry) -> bool {
+    e.get(PURGED).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Lowercase hex.

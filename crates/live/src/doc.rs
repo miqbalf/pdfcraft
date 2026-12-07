@@ -50,7 +50,7 @@ impl Write {
 /// The room's replica.
 pub struct PdfDoc {
     y: YReplica,
-    roots: [MapRef; 6],
+    roots: [MapRef; 7],
     seen: Arc<Mutex<Vec<PdfChange>>>,
     /// The whole document as plain values, kept in step with every change: each change re-reads
     /// only the entries it touched (FX3: a whole read per remote batch, and one per frame in
@@ -60,7 +60,7 @@ pub struct PdfDoc {
     whole_reads: usize,
 }
 
-fn roots_of(doc: &Doc) -> [MapRef; 6] {
+fn roots_of(doc: &Doc) -> [MapRef; 7] {
     RootName::ALL.map(|r| doc.get_or_insert_map(r.key()))
 }
 

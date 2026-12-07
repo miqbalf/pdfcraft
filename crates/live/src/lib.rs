@@ -11,7 +11,8 @@
 //! - [`land`]: a [`Snapshot`] into an object graph, with tombstones hidden (the remote side, the
 //!   resync and the worker's save).
 //! - [`doc`]: [`PdfDoc`], the `craft-collab` replica.
-//! - [`gate`]: what runs while live, and why the rest is greyed out.
+//! - [`gate`]: how each edit runs while live (free, under page locks, or as a step).
+//! - [`docstep`]: whole-document steps: the room moves to a new base file (lane P1).
 //! - [`undo`], [`tomb`], [`presence`]: per-user undo, Restore and its notices, carets.
 //! - [`content`], [`blob`]: page content edits under page locks, packages inline or as blobs,
 //!   content undo (lane PO).
@@ -25,6 +26,7 @@ pub mod blob;
 pub mod content;
 pub mod desktop;
 pub mod doc;
+pub mod docstep;
 pub mod gate;
 pub mod kind;
 pub mod land;
@@ -40,6 +42,7 @@ pub mod undo;
 pub use blob::{BlobClient, BlobDone, BlobError, BlobRoutes, MemBlobClient, MemBlobs};
 pub use content::{Editing, Package, PageContent, install_packages};
 pub use doc::{PdfChange, PdfDoc, Write};
+pub use docstep::{BaseValue, StepLine, base_of, what_key};
 pub use gate::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, SIGNED_TEXT, gate};
 pub use kind::{Pdf, PdfCaret, PdfEdit, PdfPos};
 pub use land::{Landing, Refs, land, land_all};

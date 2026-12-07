@@ -56,9 +56,15 @@ struct Peer {
 
 impl Peer {
     fn join(relay: &MemRelay, uid: &str, bytes: &Arc<Vec<u8>>) -> Peer {
+        Peer::join_with(relay, uid, bytes, &[])
+    }
+
+    /// [`Peer::join`] naming the handshake capabilities `caps` (`["steps"]` for an editor that
+    /// takes part in steps, `["step"]` for the document service).
+    fn join_with(relay: &MemRelay, uid: &str, bytes: &Arc<Vec<u8>>, caps: &[&str]) -> Peer {
         let mut session = Session::new().with_clock(|| 1_700_000_000);
         let doc = session.open("live.pdf", None, bytes.clone(), None).expect("opens");
-        let hub = relay.connect(uid, uid, true);
+        let hub = relay.connect_with_caps(uid, uid, true, caps);
         let live = PdfLive::start(hub, ROOM, &mut session, doc, uid, Access::Edit).expect("starts");
         Peer { session, doc, live, notices: Vec::new() }
     }
@@ -691,6 +697,8 @@ fn read_changed_agrees_with_whole_reads_for_random_edits() {
 }
 
 mod content;
+
+mod steps;
 
 mod forms;
 

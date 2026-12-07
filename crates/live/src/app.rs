@@ -51,6 +51,13 @@ pub(crate) struct Mapping {
     pub content_history: Vec<(bool, Group)>,
     /// A content edit's writes were refused.
     pub publish_failed: bool,
+    /// Whole-document step Undo and Redo taken, to run as steps (lane P1): (redo, step).
+    pub doc_history: Vec<(bool, Group)>,
+    /// The shared state right after this window's last whole-document step was sent: Undo or
+    /// Redo of a step is refused once it differs (the touched part is the whole document).
+    pub step_view: Option<std::sync::Arc<Snapshot>>,
+    /// The base file this engine shows: its sha256, `None` for the pinned file (lane P1).
+    pub base_shown: Option<String>,
 }
 
 impl Mapping {
@@ -73,6 +80,9 @@ impl Mapping {
             order: Vec::new(),
             content_history: Vec::new(),
             publish_failed: false,
+            doc_history: Vec::new(),
+            step_view: None,
+            base_shown: None,
         }
     }
 
@@ -120,6 +130,27 @@ fn scopes(only: Option<&BTreeSet<(RootName, String)>>) -> Vec<RemoteScope> {
     out
 }
 
+/// Write each minted live id into the object it names (pages, fields and bookmarks as
+/// `/PCLiveId`, annotations as `/NM craft-live:<hex>`). One that does not take is logged.
+pub(crate) fn stamp(doc: &mut pdfcraft_cos::Document, mints: &[Mint]) {
+    for m in mints {
+        let done = u64::from_str_radix(&m.id, 16).map_err(|e| e.to_string()).and_then(|n| match m.root {
+            RootName::Pages => pdfcraft_organize::PageId::parse(&m.id)
+                .ok_or_else(|| "bad id".to_owned())
+                .and_then(|id| pdfcraft_organize::set_page_live_id(doc, m.at, &id).map_err(|e| e.to_string())),
+            RootName::Annots => pdfcraft_annot::live::set_live_id(doc, m.at, n).map_err(|e| e.to_string()),
+            RootName::Forms => pdfcraft_forms::live::set_live_id(doc, m.at, n).map_err(|e| e.to_string()),
+            RootName::Outline => doc
+                .update_dict(m.at, |d| d.set(b"PCLiveId".to_vec(), pdfcraft_cos::Object::String(pdfcraft_cos::PdfString::text(&m.id))))
+                .map_err(|e| e.to_string()),
+            _ => Ok(()),
+        });
+        if let Err(e) = done {
+            log::warn!("pdfcraft-live: id {} was not written back: {e}", m.id);
+        }
+    }
+}
+
 impl PdfApp<'_> {
     /// Land `snap` (all, or `only`) into the engine, with no undo step.
     fn land(&mut self, snap: &Snapshot, only: Option<&BTreeSet<(RootName, String)>>) -> Result<(), String> {
@@ -165,24 +196,7 @@ impl PdfApp<'_> {
         let roots: BTreeSet<(RootName, String)> = mints.iter().map(|m| (m.root, String::new())).collect();
         let scopes = scopes(Some(&roots));
         let r = self.session.apply_remote(self.map.doc, &scopes, |ed| {
-            let doc = ed.cos_mut();
-            for m in &mints {
-                let n = u64::from_str_radix(&m.id, 16).map_err(|e| EditError::Invalid(e.to_string()))?;
-                let done = match m.root {
-                    RootName::Pages => pdfcraft_organize::PageId::parse(&m.id)
-                        .ok_or_else(|| "bad id".to_owned())
-                        .and_then(|id| pdfcraft_organize::set_page_live_id(doc, m.at, &id).map_err(|e| e.to_string())),
-                    RootName::Annots => pdfcraft_annot::live::set_live_id(doc, m.at, n).map_err(|e| e.to_string()),
-                    RootName::Forms => pdfcraft_forms::live::set_live_id(doc, m.at, n).map_err(|e| e.to_string()),
-                    RootName::Outline => doc
-                        .update_dict(m.at, |d| d.set(b"PCLiveId".to_vec(), pdfcraft_cos::Object::String(pdfcraft_cos::PdfString::text(&m.id))))
-                        .map_err(|e| e.to_string()),
-                    _ => Ok(()),
-                };
-                if let Err(e) = done {
-                    log::warn!("pdfcraft-live: id {} was not written back: {e}", m.id);
-                }
-            }
+            stamp(ed.cos_mut(), &mints);
             Ok(())
         });
         r.map_err(|e| e.to_string())
@@ -218,9 +232,19 @@ impl PdfApp<'_> {
         match gate(&l.edit) {
             Gate::Refused(why) => return Err(LocalError::Refused(why)),
             Gate::Ordered => return Err(LocalError::Refused(crate::content::ORDERED_TEXT.to_owned())),
+            // A whole-document step runs through `PdfLive::run_step`; one that reached the engine
+            // directly is put back.
+            Gate::Step { .. } => return Err(LocalError::Refused(crate::docstep::STEP_FAILED.to_owned())),
             _ => {}
         }
-        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: replica.view(), minted: &self.map.mints };
+        let mut ctx = Ctx {
+            space: self.map.space,
+            next: &mut self.map.next,
+            uid: &self.map.uid,
+            replica: replica.view(),
+            minted: &self.map.mints,
+            step: false,
+        };
         let p = plan(&mut ctx, l).map_err(LocalError::Refused)?;
         let mints = p.mints;
         // Only a write to the pages root can change the page order (FX2: a second full snapshot
@@ -240,6 +264,11 @@ impl PdfApp<'_> {
 
     fn history(&mut self, replica: &mut PdfDoc, redo: bool, updates: &mut Vec<Vec<u8>>) -> Result<(), LocalError> {
         let Some(g) = self.map.undo.take(redo) else { return Ok(()) };
+        // A whole-document step is undone as a step of its own, from the pump (lane P1).
+        if crate::docstep::is_doc_group(&g) {
+            self.map.doc_history.push((redo, g));
+            return Ok(());
+        }
         // A content step runs under its pages' locks, from the pump (lane PO).
         if crate::content::is_content_group(&g) {
             self.map.content_history.push((redo, g));
@@ -398,6 +427,10 @@ impl LiveApp<Pdf> for PdfApp<'_> {
 
     fn apply(&mut self, replica: &PdfDoc, changes: &[PdfChange]) -> Result<(), String> {
         let snap = replica.view();
+        // The room moved to another base file: the pump swaps to it and lands everything then.
+        if crate::docstep::base_sha(snap) != self.map.base_shown {
+            return Ok(());
+        }
         let only: BTreeSet<(RootName, String)> = changes.iter().map(|c| (c.root, c.id.clone())).collect();
         let told = self.map.tombs.deletes(snap, &only, &self.map.uid);
         self.map.notices.extend(told);
@@ -405,11 +438,15 @@ impl LiveApp<Pdf> for PdfApp<'_> {
     }
 
     fn resync(&mut self, replica: &PdfDoc) -> Result<(), String> {
+        if crate::docstep::base_sha(replica.view()) != self.map.base_shown {
+            return Ok(());
+        }
         self.land(replica.view(), None)
     }
 
     fn reset(&mut self, space: u32) {
         self.map.undo.clear();
+        self.map.doc_history.clear();
         self.map.tombs.told.clear();
         self.map.tombs.recent.clear();
         self.map.echo.clear();

@@ -1,0 +1,859 @@
+//! Whole-document steps (lane P1, `steps-gd/P1/DESIGN.md`): an edit live editing cannot share
+//! key by key (pages from another file, attachments, tags, scripts, redaction, sanitize, PDF/A,
+//! protection…) runs once on the holder's full document under the room's step lock, and the room
+//! moves to the result as its new **base file**.
+//!
+//! - **Holder** ([`PdfLive::run_step`]): asks for the step (slow lease); once the room drained it
+//!   runs the edit on the engine with the edit observer unbound, diffs the object graphs before
+//!   and after into key writes (the free edits' own planner, [`crate::local::plan`], with new
+//!   pages taking their content from the base), writes the minted live ids into the result, and
+//!   lays the result over the current base as an incremental update: object numbers are kept, so
+//!   every id survives. The bytes travel inline up to [`MAX_INLINE_BYTES`], else through the
+//!   room's blob store first. The writes and the `doc/base` value leave as the step's one op;
+//!   then the holder swaps its own engine to the new base.
+//! - **Peers** (the pump, [`PdfLive::doc_step`]): a `doc/base` that is not the one this engine
+//!   shows is fetched (checked by sha256 and size), swapped in with `Session::mark_saved` (same
+//!   document id, the new object graph) and everything is landed again. While it loads, edits
+//!   wait ([`LOADING`]).
+//! - **Purge**: a redaction or a security step marks what it removed `purged`, with its text
+//!   cleared: it never lands again and is never restored. Its base says `rewrite`, so the worker
+//!   writes the file whole from then on (no earlier revision keeps what was removed).
+//! - **Final** (Protect, Remove protection): the holder's own full save is the base, marked
+//!   `final`; the worker writes it as it is and every window ends live editing ([`FINAL_TEXT`]).
+//! - **Undo**: the step is one entry of this window's undo log; Undo and Redo of it are steps
+//!   too, refused when another editor's change landed since ([`UNDO_CONFLICT`]).
+//! - **Signed files** never take a step (the e-sign rule), and no window or worker installs a base
+//!   over a signed file or a signed base.
+
+use std::sync::Arc;
+
+use craft_collab::Hub;
+use craft_live::{LockAnswer, SendError, StepFailure, StepSent, StepUndo};
+use pdfcraft_cos::{Document, SaveOptions};
+use pdfcraft_engine::{Edit, RemoteScope, Scope, Session};
+use pdfcraft_organize::pagepack::{self, MAX_INLINE_BYTES, MAX_PACKAGE_BYTES};
+use serde_json::{Map, Value, json};
+
+use crate::app::{PdfApp, stamp};
+use crate::blob::{b64_decode, b64_encode, is_sha256};
+use crate::doc::{PdfDoc, Write};
+use crate::gate::{SIGNED_TEXT, is_final, kind, purges};
+use crate::kind::Local;
+use crate::local::{Ctx, plan};
+use crate::schema::{BASE, CONTENT, CONTENT_BASE, CONTENTS, DEL, PURGED, RootName, Snapshot, VALUE, deleted};
+use crate::session::PdfLive;
+use crate::tomb::Notice;
+use crate::undo::{Group, KeyWrite, run};
+
+// ── texts (English keys; craft-i18n holds the translations) ───────────────────────────────────
+
+/// The holder's text when a step could not be made.
+pub const STEP_FAILED: &str = "That change could not be made, try again.";
+/// The change is larger than a step takes.
+pub const STEP_TOO_LARGE: &str = "That change is too large to make while others are editing.";
+/// No link to the other editors.
+pub const STEP_OFFLINE: &str = "This change needs the connection to the other editors. Try again once you are reconnected.";
+/// Someone in the room runs an older or different editor (`old_peer`).
+pub const STEP_OLD_CLIENT: &str =
+    "This feature is paused because someone in the file uses an older or different version of the editor. It works again when they reload.";
+/// No document service that saves steps is in the room (`no_saver`).
+pub const STEP_NO_SERVICE: &str = "This feature needs the document service, which is not running right now. Try again in a moment.";
+/// The holder's own earlier change is still being made.
+pub const STEP_BUSY: &str = "Your previous change is still being made. Try again in a moment.";
+/// Undo or Redo of a whole-document step after someone else changed the document.
+pub const UNDO_CONFLICT: &str = "This Undo would change the document, which someone else has changed since. It wasn't undone.";
+/// Another editor holds a page (a text box or an object being edited) when the step would run.
+pub const PAGE_HELD: &str = "Someone is still editing a page, so that change was not made. Try again when they finish.";
+/// The room moved to a base this window cannot open or check: it leaves live editing.
+pub const BASE_FAILED_TEXT: &str =
+    "Another editor's change to the whole document could not be loaded here, so live editing ended in this window. Open the file again to go on.";
+/// A final step (password protection changed) ended live editing.
+pub const FINAL_TEXT: &str = "The PDF's password protection was changed, so live editing ended. Open the file again to go on.";
+
+/// Peers, while paused: `{name}` is the holder, `{what}` comes from the kind ([`what_key`]).
+pub const PAUSED: &str = "{name} is changing {what}… Your changes continue in a moment.";
+/// Peers, once the pause is longer than [`STILL_MS`].
+pub const STILL_WAITING: &str = "Still waiting for {name}'s change.";
+/// The holder, while its step runs.
+pub const MAKING: &str = "Making this change for everyone… This one can take a little longer.";
+/// The holder, while another step runs.
+pub const WAITING_FOR: &str = "Waiting for {name}'s change…";
+/// A window loading the new base of another editor's step.
+pub const LOADING: &str = "Loading {name}'s change…";
+/// Why edits wait while this window loads another editor's change (the edit gate's reason).
+pub const LOADING_HOLD: &str = "Loading another editor's change…";
+/// `{name}` when the roster has no name.
+pub const ANOTHER_EDITOR: &str = "Another editor";
+/// After this long a pause says it is still waiting.
+pub const STILL_MS: f64 = 3000.0;
+
+/// The `{what}` phrase of a step kind (English key, translation context `step`).
+#[must_use]
+pub fn what_key(k: &str) -> &'static str {
+    match k {
+        kind::PAGES => "the pages",
+        kind::FORM => "the form",
+        kind::ATTACH => "the attachments",
+        kind::ACCESS => "the accessibility tags",
+        kind::SCRIPTS => "the scripts",
+        kind::REDACT => "the redactions",
+        kind::SECURITY => "the document's security",
+        _ => "the document",
+    }
+}
+
+/// A line for the window: a text key with its arguments (`what` is a [`what_key`] to translate
+/// before it goes in).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepLine {
+    pub key: &'static str,
+    pub name: Option<String>,
+    pub what: Option<&'static str>,
+}
+
+/// The largest base file a step takes: what the room's blob store takes for one package.
+pub const MAX_BASE_BYTES: usize = MAX_PACKAGE_BYTES;
+
+// ── the base value ────────────────────────────────────────────────────────────────────────────
+
+/// The room's base file as `doc/base` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseValue {
+    /// Counts the room's base swaps (the step that made it).
+    pub generation: u64,
+    pub sha256: String,
+    pub size: u64,
+    /// The bytes, when they travel in the replica.
+    pub inline: Option<Vec<u8>>,
+    pub kind: String,
+    /// The uid of the editor whose step made it.
+    pub by: String,
+    /// From this base on, the saved file is written whole (a purge happened).
+    pub rewrite: bool,
+    /// A final step: the worker writes it as it is and live editing ends.
+    pub last: bool,
+}
+
+impl BaseValue {
+    /// The replica value.
+    #[must_use]
+    pub fn value(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("gen".into(), json!(self.generation));
+        m.insert("sha256".into(), json!(self.sha256));
+        m.insert("size".into(), json!(self.size));
+        if let Some(b) = &self.inline {
+            m.insert("inline".into(), json!(b64_encode(b)));
+        }
+        m.insert("kind".into(), json!(self.kind));
+        m.insert("by".into(), json!(self.by));
+        m.insert("rewrite".into(), json!(self.rewrite));
+        m.insert("final".into(), json!(self.last));
+        Value::Object(m)
+    }
+
+    /// Read a replica value; `None` for anything that is not well formed (a peer's junk is
+    /// ignored, never half read).
+    #[must_use]
+    pub fn of(v: &Value) -> Option<BaseValue> {
+        let m = v.as_object()?;
+        let sha256 = m.get("sha256")?.as_str().filter(|s| is_sha256(s))?.to_owned();
+        let size = m.get("size")?.as_u64().filter(|n| *n <= MAX_BASE_BYTES as u64)?;
+        let inline = match m.get("inline") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().and_then(b64_decode).filter(|b| b.len() as u64 == size)?),
+        };
+        let text = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").chars().take(64).collect::<String>();
+        Some(BaseValue {
+            generation: m.get("gen").and_then(Value::as_u64).unwrap_or(0),
+            sha256,
+            size,
+            inline,
+            kind: text("kind"),
+            by: text("by"),
+            rewrite: m.get("rewrite").and_then(Value::as_bool).unwrap_or(false),
+            last: m.get("final").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+/// The base value a snapshot names (`None`: the pinned file, or a value that does not read).
+#[must_use]
+pub fn base_of(snap: &Snapshot) -> Option<BaseValue> {
+    snap.doc.get(BASE).and_then(|e| e.get(VALUE)).and_then(BaseValue::of)
+}
+
+/// The sha256 of the base a snapshot names (`None`: the pinned file).
+#[must_use]
+pub fn base_sha(snap: &Snapshot) -> Option<String> {
+    base_of(snap).map(|b| b.sha256)
+}
+
+/// Whether an undo group is a whole-document step (it writes the base).
+pub(crate) fn is_doc_group(g: &Group) -> bool {
+    g.writes.iter().any(|w| w.root == RootName::Doc && w.id == BASE)
+}
+
+/// The bytes of `doc` laid over the base `base` as an incremental update of it: every object
+/// keeps its number, so ids made from object numbers stay what they were.
+pub fn new_base(base: &Arc<Vec<u8>>, doc: &Document) -> Result<Vec<u8>, String> {
+    let mut out = Document::open(base.clone()).map_err(|e| format!("the base does not open: {e}"))?;
+    out.overlay_changes_from(doc).map_err(|e| e.to_string())?;
+    pdfcraft_cos::write_incremental(&out, &SaveOptions::default()).map_err(|e| e.to_string())
+}
+
+/// Whether `bytes` are a file a live room may take as its base: it opens without a password and
+/// carries no signature (the e-sign rule).
+#[must_use]
+pub fn base_allowed(bytes: &Arc<Vec<u8>>) -> bool {
+    let mut s = Session::new();
+    s.set_javascript(false);
+    match s.open("base.pdf", None, bytes.clone(), None) {
+        Ok(id) => s.live_cos(id).is_some() && s.get(id).is_some_and(|d| !d.is_signed()),
+        Err(_) => false,
+    }
+}
+
+// ── state ─────────────────────────────────────────────────────────────────────────────────────
+
+/// What a step sends once drained, made ready on [`LockAnswer::Drained`].
+struct Prepared {
+    writes: Vec<Write>,
+    undo: Group,
+    base: BaseValue,
+    bytes: Arc<Vec<u8>>,
+    /// The engine before the step ran, to put back when it does not happen.
+    before: Option<Document>,
+    /// An Undo or Redo of a step: (redo, the group taken, its inverse).
+    history: Option<(bool, Group, Group)>,
+}
+
+enum Work {
+    Edit(Edit),
+    History(bool, Group),
+}
+
+struct Pending {
+    work: Option<Work>,
+    kind: &'static str,
+    granted: bool,
+    waiting_for: Option<String>,
+    prepared: Option<Prepared>,
+    uploading: bool,
+}
+
+/// The whole-document step state of one window.
+#[derive(Default)]
+pub(crate) struct DocSteps {
+    pending: Option<Pending>,
+    /// The bytes of the base this engine shows.
+    current: Option<Arc<Vec<u8>>>,
+    /// The pinned file's bytes.
+    pinned: Option<Arc<Vec<u8>>>,
+    /// The base being loaded, and who made it.
+    loading: Option<(String, String)>,
+    /// Live editing ended here (a final step, a base that does not load), with why.
+    ended: Option<String>,
+    paused_since: Option<f64>,
+}
+
+impl DocSteps {
+    pub(crate) fn start(&mut self, pinned: Arc<Vec<u8>>) {
+        self.current = Some(pinned.clone());
+        self.pinned = Some(pinned);
+    }
+}
+
+fn failure_text(why: StepFailure, off: Option<&str>) -> &'static str {
+    match why {
+        StepFailure::TooLarge => STEP_TOO_LARGE,
+        StepFailure::Offline | StepFailure::LinkLost => STEP_OFFLINE,
+        StepFailure::Unavailable => match off {
+            Some(craft_collab::REASON_OLD_PEER) => STEP_OLD_CLIENT,
+            _ => STEP_NO_SERVICE,
+        },
+        StepFailure::ReadOnly => "This file is read-only for you.",
+        _ => STEP_FAILED,
+    }
+}
+
+impl<H: Hub> PdfLive<H> {
+    /// Whether this window is loading the base of another editor's step (edits wait).
+    #[must_use]
+    pub fn base_loading(&self) -> bool {
+        self.steps.loading.is_some()
+    }
+
+    /// Live editing ended in this window because of a step (a final step, a base that does not
+    /// load), with why: the host leaves the session and keeps the document for one person.
+    #[must_use]
+    pub fn step_ended(&self) -> Option<&str> {
+        self.steps.ended.as_deref()
+    }
+
+    /// Whether this window's own whole-document step is still being made.
+    #[must_use]
+    pub fn step_pending(&self) -> bool {
+        self.steps.pending.is_some() || !self.map.doc_history.is_empty()
+    }
+
+    /// The line the window shows about steps now: its own step, another editor's, or a base
+    /// loading; `None` when there is none.
+    #[must_use]
+    pub fn step_line(&self) -> Option<StepLine> {
+        if let Some((_, by)) = &self.steps.loading {
+            return Some(StepLine { key: LOADING, name: Some(self.display(by)), what: None });
+        }
+        if let Some(p) = &self.steps.pending {
+            if let Some(name) = &p.waiting_for {
+                return Some(StepLine { key: WAITING_FOR, name: Some(name.clone()), what: None });
+            }
+            return Some(StepLine { key: MAKING, name: None, what: None });
+        }
+        let pause = self.core.paused()?;
+        let name = if pause.holder.trim().is_empty() { ANOTHER_EDITOR.to_owned() } else { pause.holder.clone() };
+        let still = self.steps.paused_since.is_some_and(|t| self.now() - t > STILL_MS);
+        Some(StepLine { key: if still { STILL_WAITING } else { PAUSED }, name: Some(name), what: (!still).then(|| what_key(&pause.kind)) })
+    }
+
+    fn display(&self, uid: &str) -> String {
+        let name = self.map.tombs.name(uid);
+        if name.is_empty() { ANOTHER_EDITOR.to_owned() } else { name }
+    }
+
+    /// Why `edit`, a whole-document step, cannot be asked for now; `None`: it can.
+    #[must_use]
+    pub fn step_refusal(&self, edit: &Edit) -> Option<String> {
+        if self.map.signed {
+            return Some(SIGNED_TEXT.to_owned());
+        }
+        if !self.core.editable() {
+            return Some(self.core.not_editable());
+        }
+        if let Some(why) = self.step_class_refusal(&todays_text(edit)) {
+            return Some(why);
+        }
+        if self.step_pending() {
+            return Some(STEP_BUSY.to_owned());
+        }
+        None
+    }
+
+    /// Why a whole-document command is greyed out now: only while the room takes no steps, with
+    /// the reason the relay gave, else `todays` (switched off, no right, an older relay: design
+    /// 6.3). `None` while steps are available.
+    #[must_use]
+    pub fn step_class_refusal(&self, todays: &str) -> Option<String> {
+        if self.core.steps_available() {
+            return None;
+        }
+        Some(match self.core.steps_off_reason() {
+            Some(craft_collab::REASON_OLD_PEER) => STEP_OLD_CLIENT.to_owned(),
+            Some(craft_collab::REASON_NO_SAVER) => STEP_NO_SERVICE.to_owned(),
+            _ => todays.to_owned(),
+        })
+    }
+
+    /// Run `edit` as a whole-document step: asked for now, run once the room drained (a later
+    /// pump). Err(why) when it cannot start.
+    pub fn run_step(&mut self, edit: Edit) -> Result<(), String> {
+        if let Some(why) = self.step_refusal(&edit) {
+            return Err(why);
+        }
+        let kind = match crate::gate::gate(&edit) {
+            crate::gate::Gate::Step { kind } => kind,
+            _ => kind::DOCUMENT,
+        };
+        self.core.step_request(kind, true);
+        self.steps.pending =
+            Some(Pending { work: Some(Work::Edit(edit)), kind, granted: false, waiting_for: None, prepared: None, uploading: false });
+        Ok(())
+    }
+
+    /// One frame of whole-document steps (from [`PdfLive::pump`]): follow the room's base, drive
+    /// this window's own step, run Undo and Redo of steps.
+    pub(crate) fn doc_step(&mut self, session: &mut Session) {
+        let now = self.now();
+        match (self.core.paused().is_some(), self.steps.paused_since) {
+            (true, None) => self.steps.paused_since = Some(now),
+            (false, Some(_)) => self.steps.paused_since = None,
+            _ => {}
+        }
+        if self.steps.ended.is_some() {
+            return;
+        }
+        self.follow_base(session);
+        if self.steps.pending.is_none()
+            && let Some((redo, g)) = (!self.map.doc_history.is_empty()).then(|| self.map.doc_history.remove(0))
+        {
+            if self.changed_since_step() {
+                self.map.undo.put_back(redo, g);
+                self.map.notices.push(Notice { text: UNDO_CONFLICT.to_owned(), restore: None });
+            } else if let Some(why) = self.step_refusal(&Edit::Batch { label: "Undo".into(), edits: Vec::new() }) {
+                self.map.undo.put_back(redo, g);
+                self.map.notices.push(Notice { text: why, restore: None });
+            } else {
+                let kind = kind::DOCUMENT;
+                self.core.step_request(kind, true);
+                self.steps.pending =
+                    Some(Pending { work: Some(Work::History(redo, g)), kind, granted: false, waiting_for: None, prepared: None, uploading: false });
+            }
+        }
+        self.drive(session);
+    }
+
+    fn drive(&mut self, session: &mut Session) {
+        while let Some(answer) = self.core.step_poll() {
+            let Some(p) = self.steps.pending.as_mut() else {
+                continue;
+            };
+            match answer {
+                LockAnswer::Busy { holder } => p.waiting_for = Some(holder),
+                LockAnswer::Granted { .. } => {
+                    p.granted = true;
+                    p.waiting_for = None;
+                }
+                LockAnswer::Drained { .. } => {
+                    p.waiting_for = None;
+                    match self.prepare(session) {
+                        Ok(()) => {}
+                        Err(why) => {
+                            self.core.step_release(None);
+                            self.fail(session, &why);
+                        }
+                    }
+                }
+                LockAnswer::Ordered { .. } => {
+                    let last = self.steps.pending.take().and_then(|p| p.prepared).is_some_and(|p| p.base.last);
+                    if last {
+                        self.steps.ended = Some(FINAL_TEXT.to_owned());
+                    }
+                }
+                LockAnswer::Failed(why) => {
+                    let off = self.core.steps_off_reason().map(str::to_owned);
+                    let text = failure_text(why, off.as_deref());
+                    self.fail(session, text);
+                }
+            }
+        }
+        // An upload under the lock: send once it is in.
+        let sha = match self.steps.pending.as_ref() {
+            Some(Pending { uploading: true, prepared: Some(pr), .. }) => pr.base.sha256.clone(),
+            _ => return,
+        };
+        match self.content.base_put_done(&sha) {
+            None => {}
+            Some(Ok(())) => {
+                if let Some(p) = self.steps.pending.as_mut() {
+                    p.uploading = false;
+                }
+                self.send(session);
+            }
+            Some(Err(e)) => {
+                log::info!("pdfcraft-live: a base upload failed: {e}");
+                self.core.step_release(None);
+                self.fail(session, STEP_FAILED);
+            }
+        }
+    }
+
+    /// The step did not happen: put the engine back, put an Undo back, and say why.
+    fn fail(&mut self, session: &mut Session, why: &str) {
+        let Some(p) = self.steps.pending.take() else { return };
+        if let Some(pr) = p.prepared {
+            if let Some(before) = pr.before {
+                let _ = session.apply_remote(self.map.doc, &[RemoteScope::Full], |ed| {
+                    *ed.cos_mut() = before;
+                    Ok(())
+                });
+            }
+            if let Some((redo, g, _)) = pr.history {
+                self.map.undo.put_back(redo, g);
+            }
+        } else if let Some(Work::History(redo, g)) = p.work {
+            self.map.undo.put_back(redo, g);
+        }
+        self.map.notices.push(Notice { text: why.to_owned(), restore: None });
+        // The engine shows the room's state again.
+        self.resync(session);
+    }
+
+    /// Drained: run the work and make the step ready; send it, or upload its base first.
+    fn prepare(&mut self, session: &mut Session) -> Result<(), String> {
+        if self.map.signed || session.get(self.map.doc).is_some_and(pdfcraft_engine::Document::is_signed) {
+            return Err(SIGNED_TEXT.to_owned());
+        }
+        if self.content_pending() || self.has_other_page_holds() {
+            return Err(PAGE_HELD.to_owned());
+        }
+        let Some(p) = self.steps.pending.as_mut() else { return Ok(()) };
+        let kind = p.kind;
+        let work = p.work.take();
+        let prepared = match work {
+            Some(Work::Edit(edit)) => self.prepare_edit(session, edit, kind)?,
+            Some(Work::History(redo, g)) => self.prepare_history(redo, g)?,
+            None => return Ok(()),
+        };
+        if prepared.bytes.len() > MAX_BASE_BYTES {
+            if let Some(p) = self.steps.pending.as_mut() {
+                p.prepared = Some(prepared);
+            }
+            return Err(STEP_TOO_LARGE.to_owned());
+        }
+        // Only a base made now goes up: an Undo or Redo names one the room already has (the
+        // pinned file, or a step's base already in the store).
+        let upload = prepared.base.inline.is_none() && prepared.history.is_none();
+        let (sha, bytes) = (prepared.base.sha256.clone(), prepared.bytes.clone());
+        if let Some(p) = self.steps.pending.as_mut() {
+            p.prepared = Some(prepared);
+            p.uploading = upload;
+        }
+        self.content.keep_blob(&sha, bytes.clone());
+        if upload {
+            if !self.content.has_blobs() {
+                return Err(STEP_TOO_LARGE.to_owned());
+            }
+            let now = self.now();
+            self.content.put_base(&sha, bytes, now);
+            return Ok(());
+        }
+        self.send(session);
+        Ok(())
+    }
+
+    /// Whether the shared state changed since this window's last step was sent (a redraw that
+    /// moved a rectangle by a hair is no change).
+    fn changed_since_step(&self) -> bool {
+        let (Some(then), Some(now)) = (self.map.step_view.as_ref(), self.replica().map(PdfDoc::view)) else { return false };
+        !same_but_rects(then, now)
+    }
+
+    fn has_other_page_holds(&self) -> bool {
+        self.replica().is_some_and(|r| r.view().pages.keys().any(|id| self.page_busy(id).is_some()))
+    }
+
+    fn base_value(&self, bytes: &[u8], kind: &str, rewrite: bool, last: bool) -> BaseValue {
+        let prev = self.replica().and_then(|r| base_of(r.view()));
+        BaseValue {
+            generation: prev.as_ref().map_or(0, |b| b.generation) + 1,
+            sha256: pagepack::sha256_hex(bytes),
+            size: bytes.len() as u64,
+            inline: (bytes.len() <= MAX_INLINE_BYTES).then(|| bytes.to_vec()),
+            kind: kind.to_owned(),
+            by: self.map.uid.clone(),
+            rewrite: rewrite || prev.is_some_and(|b| b.rewrite),
+            last,
+        }
+    }
+
+    fn prepare_edit(&mut self, session: &mut Session, edit: Edit, kind: &'static str) -> Result<Prepared, String> {
+        let doc = self.map.doc;
+        let before = session.live_cos(doc).ok_or_else(|| STEP_FAILED.to_owned())?.clone();
+        let last = is_final(&edit);
+        // The step's edit is not a free edit: the observer must not hear of it.
+        session.set_edit_observer(doc, None);
+        let ran = session.apply(doc, edit.clone());
+        self.install_observer(session);
+        if let Err(e) = ran {
+            return Err(e.to_string());
+        }
+        let after = session.live_cos(doc).ok_or_else(|| STEP_FAILED.to_owned())?.clone();
+        let snap = self.replica().map(|r| r.view().clone()).unwrap_or_default();
+        let base_before = snap.doc.get(BASE).and_then(|e| e.get(VALUE)).cloned().unwrap_or(Value::Null);
+        if last {
+            // Protection changed: the holder's own save is the file, written whole.
+            let bytes = session.save_bytes(doc).map_err(|e| e.to_string())?;
+            let base = self.base_value(&bytes, kind, true, true);
+            let undo = Group {
+                writes: vec![KeyWrite { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), before: base_before, after: base.value() }],
+                label: Some(edit.label()),
+            };
+            let writes = vec![Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() }];
+            return Ok(Prepared { writes, undo, base, bytes, before: Some(before), history: None });
+        }
+        let local = Local { before: before.clone(), after: after.clone(), edit: edit.clone(), scope: Scope::Full };
+        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &[], step: true };
+        let p = plan(&mut ctx, &local)?;
+        let mut stamped = after;
+        stamp(&mut stamped, &p.mints);
+        let current = self.steps.current.clone().ok_or_else(|| STEP_FAILED.to_owned())?;
+        let bytes = Arc::new(new_base(&current, &stamped)?);
+        let purge = purges(kind);
+        let base = self.base_value(&bytes, kind, purge, false);
+        let mut writes = p.writes;
+        let mut undo = p.undo;
+        // Pages whose content is a package (or blank, or a duplicate) now hold it in the base.
+        let after_snap = crate::read::snapshot(&stamped);
+        for (id, e) in &snap.pages {
+            if deleted(e) || !after_snap.pages.contains_key(id) {
+                continue;
+            }
+            let now = e.get(CONTENT).cloned().unwrap_or(Value::Null);
+            if now.is_null() || now.as_str() == Some(CONTENT_BASE) {
+                continue;
+            }
+            writes.push(Write::Key { root: RootName::Pages, id: id.clone(), key: CONTENT.into(), value: Value::from(CONTENT_BASE) });
+            undo.push(KeyWrite { root: RootName::Pages, id: id.clone(), key: CONTENT.into(), before: now, after: Value::from(CONTENT_BASE) });
+        }
+        if purge {
+            purge_writes(&mut writes, &snap);
+        }
+        writes.push(Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() });
+        undo.push(KeyWrite { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), before: base_before, after: base.value() });
+        Ok(Prepared { writes, undo: Group { writes: undo, label: Some(edit.label()) }, base, bytes, before: Some(before), history: None })
+    }
+
+    fn prepare_history(&mut self, redo: bool, g: Group) -> Result<Prepared, String> {
+        let snap = self.replica().map(|r| r.view().clone()).unwrap_or_default();
+        let ran = run(&snap, &g);
+        if ran.skipped > 0 || self.changed_since_step() {
+            self.map.undo.put_back(redo, g);
+            return Err(UNDO_CONFLICT.to_owned());
+        }
+        let target = ran.writes.iter().find_map(|w| match w {
+            Write::Key { root: RootName::Doc, id, value, .. } if id == BASE => Some(value.clone()),
+            _ => None,
+        });
+        let (base, bytes) = match target.as_ref().and_then(BaseValue::of) {
+            Some(b) => {
+                let bytes = b.inline.clone().map(Arc::new).or_else(|| self.content.blob(&b.sha256)).ok_or_else(|| STEP_FAILED.to_owned())?;
+                (b, bytes)
+            }
+            None => {
+                let bytes = self.steps.pinned.clone().ok_or_else(|| STEP_FAILED.to_owned())?;
+                let b = BaseValue {
+                    generation: 0,
+                    sha256: pagepack::sha256_hex(&bytes),
+                    size: bytes.len() as u64,
+                    inline: None,
+                    kind: kind::DOCUMENT.into(),
+                    by: self.map.uid.clone(),
+                    rewrite: false,
+                    last: false,
+                };
+                (b, bytes)
+            }
+        };
+        let inverse = ran.inverse.clone();
+        Ok(Prepared { writes: ran.writes, undo: Group::default(), base, bytes, before: None, history: Some((redo, g, inverse)) })
+    }
+
+    /// Send the prepared step as the one fenced op, then swap this engine to its base.
+    fn send(&mut self, session: &mut Session) {
+        let Some(pr) = self.steps.pending.as_mut().and_then(|p| p.prepared.as_ref()) else { return };
+        let writes = pr.writes.clone();
+        let sent = {
+            let mut app = PdfApp { session, map: &mut self.map };
+            self.core.step_with(&mut app, StepUndo::Untracked, |replica: &mut PdfDoc| {
+                let mut out = Vec::new();
+                for chunk in chunks(&writes) {
+                    out.push(replica.write(&chunk)?);
+                }
+                Ok(out)
+            })
+        };
+        match sent {
+            Ok(StepSent::Sent { .. } | StepSent::Unchanged) => {
+                self.map.step_view = self.replica().map(PdfDoc::view_handle);
+                let Some(pr) = self.steps.pending.as_mut().and_then(|p| p.prepared.as_mut()) else { return };
+                match pr.history.take() {
+                    Some((redo, _, inverse)) => self.map.undo.done(redo, inverse),
+                    None => self.map.undo.record(pr.undo.clone()),
+                }
+                pr.before = None;
+                let (bytes, last) = (pr.bytes.clone(), pr.base.last);
+                if !last {
+                    self.swap(session, bytes);
+                }
+            }
+            Err(e) => {
+                let why = match e {
+                    SendError::NotSent(f) | SendError::Refused(f) | SendError::Unknown { why: f, .. } => f,
+                };
+                let off = self.core.steps_off_reason().map(str::to_owned);
+                if matches!(e, SendError::Unknown { .. }) {
+                    // The room settles it; the pump follows whatever base it names.
+                    return;
+                }
+                self.fail(session, failure_text(why, off.as_deref()));
+            }
+        }
+    }
+
+    /// Follow the room's base: swap to the one the replica names when it is not the one shown.
+    fn follow_base(&mut self, session: &mut Session) {
+        let Some(snap) = self.replica().map(PdfDoc::view_handle) else { return };
+        let want = base_of(&snap);
+        let want_sha = want.as_ref().map(|b| b.sha256.clone());
+        if want_sha == self.map.base_shown {
+            self.steps.loading = None;
+            return;
+        }
+        // A step of this window sent and not settled yet swaps when it is sent.
+        if self.steps.pending.as_ref().is_some_and(|p| p.prepared.is_some() && p.uploading) {
+            return;
+        }
+        if want.as_ref().is_some_and(|b| b.last) {
+            self.steps.ended = Some(FINAL_TEXT.to_owned());
+            return;
+        }
+        if session.get(self.map.doc).is_some_and(pdfcraft_engine::Document::is_signed) {
+            log::warn!("pdfcraft-live: the room moved to another base over a signed file; not followed");
+            self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+            return;
+        }
+        let bytes = match &want {
+            None => self.steps.pinned.clone(),
+            Some(b) => b.inline.clone().map(Arc::new).or_else(|| self.content.blob(&b.sha256)),
+        };
+        let Some(bytes) = bytes else {
+            let Some(b) = want else { return };
+            if self.content.blob_failed(&b.sha256) || !self.content.has_blobs() {
+                self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+                return;
+            }
+            let now = self.now();
+            self.content.want_blob(&b.sha256, now);
+            self.steps.loading = Some((b.sha256.clone(), b.by.clone()));
+            return;
+        };
+        if let Some(b) = &want
+            && (pagepack::sha256_hex(&bytes) != b.sha256 || bytes.len() as u64 != b.size || !base_allowed(&bytes))
+        {
+            log::warn!("pdfcraft-live: the room's base does not check out; leaving live editing");
+            self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+            return;
+        }
+        self.steps.loading = None;
+        self.swap(session, bytes);
+    }
+
+    /// Show `bytes` as the base: the same document, its object graph reopened from them, and
+    /// everything shared landed again.
+    fn swap(&mut self, session: &mut Session, bytes: Arc<Vec<u8>>) {
+        let sha = pagepack::sha256_hex(&bytes);
+        let pinned = self.steps.pinned.as_ref().is_some_and(|p| pagepack::sha256_hex(p) == sha);
+        if let Err(e) = session.mark_saved(self.map.doc, bytes.clone(), None) {
+            log::warn!("pdfcraft-live: the new base did not open: {e}");
+            self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+            return;
+        }
+        self.content.keep_blob(&sha, bytes.clone());
+        self.content.base_swapped();
+        self.steps.current = Some(bytes);
+        let named = self.replica().and_then(|r| base_sha(r.view()));
+        self.map.base_shown = if pinned && named.is_none() { None } else { Some(sha) };
+        self.map.refs = crate::land::Refs::default();
+        // Live undo history is this window's own log; the engine's snapshots stay empty.
+        self.resync(session);
+    }
+}
+
+/// Whether two shared states hold the same, annotation rectangles aside (each peer's redraw may
+/// answer one).
+fn same_but_rects(a: &Snapshot, b: &Snapshot) -> bool {
+    let strip = |r: &crate::schema::Root| -> crate::schema::Root {
+        r.iter()
+            .map(|(id, e)| {
+                let mut e = e.clone();
+                e.remove("rect");
+                (id.clone(), e)
+            })
+            .collect()
+    };
+    a.pages == b.pages
+        && a.fields == b.fields
+        && a.forms == b.forms
+        && a.outline == b.outline
+        && a.info == b.info
+        && strip(&a.annots) == strip(&b.annots)
+}
+
+/// Split writes into updates within the replica's budget per update.
+fn chunks(writes: &[Write]) -> Vec<Vec<Write>> {
+    let mut out: Vec<Vec<Write>> = Vec::new();
+    let mut size = 0;
+    for w in writes {
+        let n = w.size();
+        if out.is_empty() || size + n > crate::schema::UPDATE_BUDGET {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += n;
+        if let Some(last) = out.last_mut() {
+            last.push(w.clone());
+        }
+    }
+    out
+}
+
+/// What a purging step tombstoned is purged, its text cleared.
+fn purge_writes(writes: &mut Vec<Write>, snap: &Snapshot) {
+    let mut extra = Vec::new();
+    for w in writes.iter() {
+        if let Write::Key { root, id, key, value } = w
+            && key == DEL
+            && value.as_bool() == Some(true)
+        {
+            extra.push(Write::Key { root: *root, id: id.clone(), key: PURGED.into(), value: Value::Bool(true) });
+            if *root == RootName::Annots && snap.annots.get(id).is_some_and(|e| e.contains_key(CONTENTS)) {
+                extra.push(Write::Key { root: *root, id: id.clone(), key: CONTENTS.into(), value: Value::from("") });
+            }
+        }
+    }
+    writes.extend(extra);
+}
+
+/// Today's refusal of a whole-document edit, for a room where steps are off (design 6.3).
+#[must_use]
+pub fn todays_text(edit: &Edit) -> String {
+    match pdfcraft_engine::live_scope(edit) {
+        pdfcraft_engine::LiveClass::Refused(r) => r.text().to_owned(),
+        _ => match edit {
+            Edit::InsertPagesFrom { .. } | Edit::ReplacePages { .. } | Edit::SpawnTemplate { .. } => crate::gate::CONTENT_IN_PO_TEXT.to_owned(),
+            _ => crate::gate::NOT_SHARED_TEXT.to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_base_value_reads_back_and_junk_reads_as_none() {
+        let b = BaseValue {
+            generation: 2,
+            sha256: "a".repeat(64),
+            size: 3,
+            inline: Some(vec![1, 2, 3]),
+            kind: "redact".into(),
+            by: "alice".into(),
+            rewrite: true,
+            last: false,
+        };
+        assert_eq!(BaseValue::of(&b.value()), Some(b));
+        assert_eq!(BaseValue::of(&json!({"sha256": "x", "size": 1})), None);
+        assert_eq!(BaseValue::of(&json!({"sha256": "a".repeat(64), "size": 9, "inline": "AQID"})), None, "inline must be the size it says");
+        assert_eq!(BaseValue::of(&json!("junk")), None);
+    }
+
+    #[test]
+    fn every_kind_has_its_own_what() {
+        for k in [kind::PAGES, kind::FORM, kind::ATTACH, kind::ACCESS, kind::SCRIPTS, kind::REDACT, kind::SECURITY] {
+            assert_ne!(what_key(k), "the document", "{k}");
+        }
+        assert_eq!(what_key("zzz"), "the document");
+    }
+
+    #[test]
+    fn writes_split_within_the_update_budget() {
+        let big = Value::from("x".repeat(crate::schema::UPDATE_BUDGET / 3));
+        let w: Vec<Write> = (0..7).map(|i| Write::Key { root: RootName::Info, id: format!("k{i}"), key: VALUE.into(), value: big.clone() }).collect();
+        let c = chunks(&w);
+        assert!(c.len() >= 3);
+        assert_eq!(c.iter().map(Vec::len).sum::<usize>(), 7);
+    }
+}

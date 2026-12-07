@@ -96,6 +96,11 @@ impl UndoLog {
         if redo { self.undo.push(inverse) } else { self.redo.push(inverse) }
     }
 
+    /// Put `g`, taken with [`Self::take`] but not run (a step that was refused), back where it was.
+    pub(crate) fn put_back(&mut self, redo: bool, g: Group) {
+        if redo { self.redo.push(g) } else { self.undo.push(g) }
+    }
+
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();

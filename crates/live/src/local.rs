@@ -25,8 +25,8 @@ use crate::gate::CONTENT_IN_PO_TEXT;
 use crate::kind::Local;
 use crate::read::read_changed;
 use crate::schema::{
-    CALC, CONTENT, CONTENT_BLANK, CONTENT_DUP, DEL, DEL_BY, DEST, Entry, FIELD, PAGE, PARENT, POS, RootName, Snapshot, TAB, VALUE, has_tombs,
-    is_live_id, is_order_key, live_id,
+    CALC, CONTENT, CONTENT_BASE, CONTENT_BLANK, CONTENT_DUP, DEL, DEL_BY, DEST, Entry, FIELD, PAGE, PARENT, POS, RootName, Snapshot, TAB, VALUE,
+    has_tombs, is_live_id, is_order_key, live_id,
 };
 use crate::tomb::Tomb;
 use crate::undo::KeyWrite;
@@ -58,6 +58,8 @@ pub(crate) struct Ctx<'a> {
     pub replica: &'a Snapshot,
     /// Ids minted earlier in this batch, not yet in the engine.
     pub minted: &'a [Mint],
+    /// A whole-document step (lane P1): new pages take their content from the new base.
+    pub step: bool,
 }
 
 impl Ctx<'_> {
@@ -305,10 +307,11 @@ pub(crate) fn plan(ctx: &mut Ctx<'_>, local: &Local) -> Result<Plan, String> {
             ids.map.entry(root).or_default().insert(id.clone(), new);
         }
     }
-    let content = new_page_content(&b, &a, &local.edit, &ids, ctx.replica)?;
+    let content = if ctx.step { HashMap::new() } else { new_page_content(&b, &a, &local.edit, &ids, ctx.replica)? };
+    let new_content = if ctx.step { Value::from(CONTENT_BASE) } else { Value::from(CONTENT_BLANK) };
     let mut out = Out { plan: &mut plan, replica: ctx.replica, puts: BTreeMap::new(), keys: BTreeMap::new() };
     for root in &roots {
-        diff_root(&mut out, *root, &b, &a, &ids, ctx.uid, &content);
+        diff_root(&mut out, *root, &b, &a, &ids, ctx.uid, &content, &new_content);
     }
     orders(&mut out, &roots, &b, &a, &ids, ctx);
     out.finish(ctx.uid);
@@ -351,7 +354,17 @@ fn new_page_content(b: &Snapshot, a: &Snapshot, edit: &Edit, ids: &Ids, replica:
     Ok(out)
 }
 
-fn diff_root(out: &mut Out<'_>, root: RootName, b: &Snapshot, a: &Snapshot, ids: &Ids, uid: &str, content: &HashMap<String, Value>) {
+#[allow(clippy::too_many_arguments)]
+fn diff_root(
+    out: &mut Out<'_>,
+    root: RootName,
+    b: &Snapshot,
+    a: &Snapshot,
+    ids: &Ids,
+    uid: &str,
+    content: &HashMap<String, Value>,
+    new_content: &Value,
+) {
     let (rb, ra) = (b.root(root), a.root(root));
     for (id, ea) in ra {
         let tid = ids.of(root, id);
@@ -364,7 +377,7 @@ fn diff_root(out: &mut Out<'_>, root: RootName, b: &Snapshot, a: &Snapshot, ids:
                     e.insert(DEL_BY.into(), Value::Null);
                 }
                 if root == RootName::Pages {
-                    e.insert(CONTENT.into(), content.get(&tid).cloned().unwrap_or_else(|| Value::from(CONTENT_BLANK)));
+                    e.insert(CONTENT.into(), content.get(&tid).cloned().unwrap_or_else(|| new_content.clone()));
                 }
                 out.puts.insert((root, tid), e);
             }

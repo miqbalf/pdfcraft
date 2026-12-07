@@ -54,6 +54,11 @@ pub const RELAY_REFUSED_TEXT: &str = "The relay refused the live session.";
 /// Fallback reason: the relay did not join the link in time.
 pub const RELAY_UNREACHABLE_TEXT: &str = "The relay could not be reached.";
 /// Said when the window opened the file for one person; `{why}` ends with a stop.
+/// The capabilities the desktop editor names in its join: it takes part in exclusive steps
+/// (pauses for another editor's, reads the step codes, listens for `room_caps`). An older relay
+/// ignores them.
+pub const JOIN_CAPS: &[&str] = &[craft_collab::CAP_STEPS];
+
 pub const NOT_SHARED_TEXT: &str = "Live editing isn't available: {why} Changes upload when you save.";
 /// Said when the launcher's session moved to another room while this window was in one.
 pub const RESTARTED_TEXT: &str = "The live session was restarted. Reopen the file.";
@@ -800,7 +805,7 @@ mod native {
                 let mut wait = RETRY_FIRST;
                 while !task_want.closed.load(Ordering::SeqCst) {
                     let token = task_want.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                    match NativeHub::connect_as(&url, &token, applied, Some(&schema)).await {
+                    match NativeHub::connect_with_caps(&url, &token, applied, Some(&schema), crate::desktop::JOIN_CAPS).await {
                         Ok(hub) => {
                             // Dropped at once (closing it) when the hub went meanwhile.
                             let _ = tx.send(hub);

@@ -103,6 +103,8 @@ pub struct PdfLive<H: Hub> {
     labels: (Vec<Label>, Vec<Label>),
     /// The installed hook took a press since.
     pressed: Arc<AtomicBool>,
+    /// Whole-document steps (lane P1).
+    pub(crate) steps: crate::docstep::DocSteps,
 }
 
 impl<H: Hub> PdfLive<H> {
@@ -127,19 +129,12 @@ impl<H: Hub> PdfLive<H> {
             clock: default_clock(),
             labels: (Vec::new(), Vec::new()),
             pressed: Arc::new(AtomicBool::new(false)),
+            steps: crate::docstep::DocSteps::default(),
         };
-        let queue = live.core.queue();
-        session.set_edit_observer(
-            doc,
-            Some(Box::new(move |ed: &Edited<'_>| {
-                queue.push(PdfEdit::Edited(Box::new(Local {
-                    before: ed.before.clone(),
-                    after: ed.after.clone(),
-                    edit: ed.edit.clone(),
-                    scope: ed.scope,
-                })));
-            })),
-        );
+        if let Some(cos) = session.live_cos(doc) {
+            live.steps.start(cos.bytes().clone());
+        }
+        live.install_observer(session);
         live.install_hook(session);
         // The engine is brought in line with the replica (ids as the room sees them).
         if let Some(replica) = live.core.live().doc() {
@@ -149,6 +144,22 @@ impl<H: Hub> PdfLive<H> {
             }
         }
         Ok(live)
+    }
+
+    /// Bind the engine's edit observer: each local edit goes to the queue.
+    pub(crate) fn install_observer(&mut self, session: &mut Session) {
+        let queue = self.core.queue();
+        session.set_edit_observer(
+            self.map.doc,
+            Some(Box::new(move |ed: &Edited<'_>| {
+                queue.push(PdfEdit::Edited(Box::new(Local {
+                    before: ed.before.clone(),
+                    after: ed.after.clone(),
+                    edit: ed.edit.clone(),
+                    scope: ed.scope,
+                })));
+            })),
+        );
     }
 
     fn install_hook(&mut self, session: &mut Session) {
@@ -179,6 +190,7 @@ impl<H: Hub> PdfLive<H> {
         for p in &peers {
             self.map.tombs.names.insert(craft_live::uid_of(&p.id).to_owned(), p.display.clone());
         }
+        self.doc_step(session);
         self.content_step(session);
         self.refresh_hook(session);
         peers
@@ -219,8 +231,15 @@ impl<H: Hub> PdfLive<H> {
         if self.map.signed {
             return Gate::Refused(SIGNED_TEXT.to_owned());
         }
+        if self.base_loading() {
+            return Gate::Refused(crate::docstep::LOADING_HOLD.to_owned());
+        }
         match gate(edit) {
             Gate::Ordered => self.content_gate(edit),
+            Gate::Step { kind } => match self.step_refusal(edit) {
+                Some(why) => Gate::Refused(why),
+                None => Gate::Step { kind },
+            },
             g => g,
         }
     }
@@ -298,12 +317,18 @@ impl<H: Hub> PdfLive<H> {
     /// Whether lock-free edits are taken now; [`PdfLive::not_editable`] says why not.
     #[must_use]
     pub fn editable(&self) -> bool {
-        !self.map.signed && self.core.editable()
+        !self.map.signed && !self.base_loading() && self.core.editable()
     }
 
     #[must_use]
     pub fn not_editable(&self) -> String {
-        if self.map.signed { SIGNED_TEXT.to_owned() } else { self.core.not_editable() }
+        if self.map.signed {
+            SIGNED_TEXT.to_owned()
+        } else if self.base_loading() {
+            crate::docstep::LOADING_HOLD.to_owned()
+        } else {
+            self.core.not_editable()
+        }
     }
 
     /// The shared document; `None` only while the link holds none (it was given up).

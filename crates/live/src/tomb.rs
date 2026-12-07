@@ -112,6 +112,15 @@ impl Tombs {
                 continue;
             }
             let name = self.name(by);
+            // Removed for good by a whole-document step (a redaction, a sanitize): said once,
+            // with nothing to bring back.
+            if crate::schema::purged(e) {
+                if self.recent.contains(&t) {
+                    out.push(Notice { text: purged_text(&name), restore: None });
+                    self.told.insert(t);
+                }
+                continue;
+            }
             match root {
                 RootName::Pages => {
                     let mine = self
@@ -148,10 +157,16 @@ impl Tombs {
     }
 }
 
+/// Something this editor worked on was removed for good by `name`'s whole-document step.
+#[must_use]
+pub fn purged_text(name: &str) -> String {
+    format!("{name} removed this for good, so it can't be brought back.")
+}
+
 /// The writes that bring `t` back, with their undo record; none when it is not deleted.
 #[must_use]
 pub(crate) fn restore_writes(snap: &Snapshot, t: &Tomb) -> Vec<(Write, KeyWrite)> {
-    if !has_tombs(t.root) || !snap.is_deleted(t.root, &t.id) {
+    if !has_tombs(t.root) || !snap.is_deleted(t.root, &t.id) || snap.root(t.root).get(&t.id).is_some_and(crate::schema::purged) {
         return Vec::new();
     }
     let by = snap.root(t.root).get(&t.id).and_then(|e| e.get(DEL_BY)).cloned().unwrap_or(Value::Null);

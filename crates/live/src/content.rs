@@ -35,7 +35,7 @@ use pdfcraft_organize::PageId;
 use pdfcraft_organize::pagepack::{self, MAX_PACKAGE_BYTES, Wire};
 use serde_json::{Map, Value};
 
-use crate::blob::{BlobClient, BlobDone, b64_decode, b64_encode, is_sha256};
+use crate::blob::{BlobClient, BlobDone, BlobError, b64_decode, b64_encode, is_sha256};
 use crate::doc::{PdfDoc, Write};
 use crate::gate::{Gate, SIGNED_TEXT};
 use crate::kind::{Local, PdfEdit};
@@ -338,6 +338,18 @@ pub(crate) struct ContentState {
     told: BTreeSet<String>,
     reconnecting: bool,
     other_events: Vec<LockEvent>,
+    /// Whole-document step uploads (lane P1): sha -> the bytes, whether one is on the way, and
+    /// its answer once in.
+    base_puts: BTreeMap<String, BasePut>,
+}
+
+/// One base file upload of a whole-document step.
+pub(crate) struct BasePut {
+    bytes: Arc<Vec<u8>>,
+    tries: u32,
+    next: f64,
+    inflight: bool,
+    pub(crate) done: Option<Result<(), BlobError>>,
 }
 
 impl ContentState {
@@ -355,6 +367,51 @@ impl ContentState {
                 self.cache_bytes -= b.len();
             }
         }
+    }
+
+    /// Fetch blob `sha` (a base file) into the cache, with the packages' retries.
+    pub(crate) fn want_blob(&mut self, sha: &str, now: f64) {
+        if !self.cache.contains_key(sha) {
+            self.fetches.entry(sha.to_owned()).or_insert(Fetch { tries: 0, next: now, inflight: false, failed: false });
+        }
+    }
+
+    /// Blob `sha`, when it is here.
+    pub(crate) fn blob(&self, sha: &str) -> Option<Arc<Vec<u8>>> {
+        self.cache.get(sha).cloned()
+    }
+
+    /// Whether fetching `sha` was given up.
+    pub(crate) fn blob_failed(&self, sha: &str) -> bool {
+        self.fetches.get(sha).is_some_and(|f| f.failed)
+    }
+
+    /// Keep `bytes` as blob `sha` (a base this window made or swapped to).
+    pub(crate) fn keep_blob(&mut self, sha: &str, bytes: Arc<Vec<u8>>) {
+        self.keep(sha, bytes);
+    }
+
+    /// Start uploading a base file.
+    pub(crate) fn put_base(&mut self, sha: &str, bytes: Arc<Vec<u8>>, now: f64) {
+        self.base_puts.insert(sha.to_owned(), BasePut { bytes, tries: 0, next: now, inflight: false, done: None });
+    }
+
+    /// The answer to a base upload, once in (taken).
+    pub(crate) fn base_put_done(&mut self, sha: &str) -> Option<Result<(), BlobError>> {
+        let done = self.base_puts.get_mut(sha)?.done.take()?;
+        self.base_puts.remove(sha);
+        Some(done)
+    }
+
+    /// Whether this window can reach the blob store.
+    pub(crate) fn has_blobs(&self) -> bool {
+        self.blobs.is_some()
+    }
+
+    /// Forget which packages this engine installed: a new base holds them all.
+    pub(crate) fn base_swapped(&mut self) {
+        self.installed.clear();
+        self.base.clear();
     }
 
     fn wanted(&self) -> BTreeSet<String> {
@@ -376,9 +433,11 @@ fn event_scope(ev: &LockEvent) -> &str {
     match ev {
         LockEvent::Granted { scope, .. }
         | LockEvent::Denied { scope, .. }
-        | LockEvent::Released { scope }
+        | LockEvent::Released { scope, .. }
         | LockEvent::HeldByOther { scope, .. }
         | LockEvent::Lost { scope, .. } => scope,
+        // Step answers and room terms name no page.
+        _ => "",
     }
 }
 
@@ -401,7 +460,7 @@ fn act<H: Hub>(core: &mut craft_live::LiveEditing<H, crate::kind::Pdf>, id: &str
 }
 
 impl<H: Hub> PdfLive<H> {
-    fn now(&self) -> f64 {
+    pub(crate) fn now(&self) -> f64 {
         let mut clock = self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (*clock)()
     }
@@ -593,6 +652,14 @@ impl<H: Hub> PdfLive<H> {
     /// Lane PO's part of a frame, after the link's pump.
     pub(crate) fn content_step(&mut self, session: &mut Session) {
         let now = self.now();
+        // While another editor's step runs, or this window swaps to a new base, no content edit
+        // starts and nothing is installed on the old pages; blobs still come and go (lane P1).
+        if self.core.paused().is_some() || self.base_loading() {
+            self.lock_events(now);
+            self.blob_answers(session, now);
+            self.send_requests(now);
+            return;
+        }
         self.lock_events(now);
         self.poll_locks(session, now);
         self.drive_locks(now);
@@ -905,7 +972,7 @@ impl<H: Hub> PdfLive<H> {
         }
         // What else the run changed (comments flattened onto a page, for one): shared as keys.
         let local = Local { before: before.clone(), after: after.clone(), edit: edit.clone(), scope: Scope::Full };
-        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &[] };
+        let mut ctx = Ctx { space: self.map.space, next: &mut self.map.next, uid: &self.map.uid, replica: &snap, minted: &[], step: false };
         let keys = match plan(&mut ctx, &local) {
             Ok(p) => p,
             Err(why) => {
@@ -955,6 +1022,17 @@ impl<H: Hub> PdfLive<H> {
         for d in done {
             match d {
                 BlobDone::Put { sha256, result } => {
+                    if let Some(up) = self.content.base_puts.get_mut(&sha256) {
+                        up.inflight = false;
+                        match result {
+                            Err(e) if e.retry() && up.tries + 1 < PUT_TRIES => {
+                                up.tries += 1;
+                                up.next = now + BACKOFF_MS * f64::from(1u32 << up.tries.min(10));
+                            }
+                            r => up.done = Some(r),
+                        }
+                        continue;
+                    }
                     let Some(Job { phase: Phase::Uploading { left, .. }, .. }) = self.content.job.as_mut() else { continue };
                     let Some(up) = left.get_mut(&sha256) else { continue };
                     up.inflight = false;
@@ -1016,6 +1094,11 @@ impl<H: Hub> PdfLive<H> {
     fn send_requests(&mut self, now: f64) {
         let Some(blobs) = self.content.blobs.as_mut() else {
             // Nothing can fetch: give up at once, and say so.
+            for up in self.content.base_puts.values_mut() {
+                if up.done.is_none() {
+                    up.done = Some(Err(BlobError::Refused("no blob store".into())));
+                }
+            }
             let stuck: Vec<String> = self.content.fetches.iter().filter(|(_, f)| !f.failed).map(|(s, _)| s.clone()).collect();
             for sha in stuck {
                 if let Some(f) = self.content.fetches.get_mut(&sha) {
@@ -1032,6 +1115,12 @@ impl<H: Hub> PdfLive<H> {
             if !f.inflight && !f.failed && f.next <= now {
                 f.inflight = true;
                 blobs.get(sha);
+            }
+        }
+        for (sha, up) in &mut self.content.base_puts {
+            if !up.inflight && up.done.is_none() && up.next <= now {
+                up.inflight = true;
+                blobs.put(sha, up.bytes.clone());
             }
         }
         if let Some(Job { phase: Phase::Uploading { left, .. }, .. }) = self.content.job.as_mut() {
