@@ -24,7 +24,7 @@ use pdfcraft_engine::{DocId, Edit};
 use pdfcraft_live::desktop::{self, Desk, DeskEvent, DeskStatus, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
 use pdfcraft_live::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, PdfLive, PdfPos, Peer, Presence, Tomb};
 use pdfcraft_ui_egui::PdfCraftApp;
-use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveTick};
+use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveStepLine, LiveTick};
 use serde_json::{Value, json};
 
 /// The window's live session. Fields drop in order: the session, then the runtime its links
@@ -200,6 +200,12 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
         if self.live.core().saved().is_some() && self.live.core().edits_saved() && app.session.get(doc).is_some_and(|d| d.dirty) {
             app.session.mark_saved_live(doc);
         }
+        // A step ended live editing here (protection changed, a change that does not load).
+        if let Some(why) = self.live.step_ended().map(str::to_owned) {
+            self.live.end(&mut app.session, "step");
+            app.notify(pdfcraft_ui_egui::i18n::t(&why).to_owned());
+            return LiveTick { keep: false, changed: true };
+        }
         changed |= self.desk.status(&self.live) != status_before;
         LiveTick { keep: true, changed }
     }
@@ -215,6 +221,7 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
             Gate::Free => LiveGate::Free,
             // A page content edit runs in lane PO's queue under its pages' locks, at a later pump.
             Gate::Ordered => LiveGate::Ordered,
+            Gate::Step { .. } => LiveGate::Step,
             Gate::Refused(why) => LiveGate::Refused(why),
             _ => LiveGate::Refused(NOT_SHARED_TEXT.to_owned()),
         }
@@ -222,9 +229,10 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
 
     fn command_refusal(&self, class: CommandClass, pages: &[usize]) -> Option<String> {
         match class {
-            CommandClass::Never(r) => Some(r.text().to_owned()),
-            CommandClass::NotShared => Some(NOT_SHARED_TEXT.to_owned()),
-            CommandClass::NewPages => Some(CONTENT_IN_PO_TEXT.to_owned()),
+            // Whole-document changes run as steps: greyed out only while the room takes none.
+            CommandClass::Never(r) => self.live.step_class_refusal(r.text()),
+            CommandClass::NotShared => self.live.step_class_refusal(NOT_SHARED_TEXT),
+            CommandClass::NewPages => self.live.step_class_refusal(CONTENT_IN_PO_TEXT),
             CommandClass::Content | CommandClass::ContentAll => {
                 if self.live.content_pending() {
                     return Some(pdfcraft_live::content::BUSY_TEXT.to_owned());
@@ -243,6 +251,14 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
 
     fn run_content(&mut self, edit: Edit) -> Result<(), String> {
         self.live.run_content(edit)
+    }
+
+    fn run_step(&mut self, edit: Edit) -> Result<(), String> {
+        self.live.run_step(edit)
+    }
+
+    fn step_line(&self) -> Option<LiveStepLine> {
+        self.live.step_line().map(|l| LiveStepLine { key: l.key.to_owned(), name: l.name, what: l.what.map(str::to_owned) })
     }
 
     /// Through the live tombstones, never the engine's own delete (PC).

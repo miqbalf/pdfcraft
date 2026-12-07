@@ -57,6 +57,28 @@ pub const RESTORE_TEXT: &str = "Restore";
 /// and the text is kept until the page is restored (PX F6).
 pub const DRAFT_PAGE_GONE_TEXT: &str = "This page was deleted. Restore it to post your comment.";
 
+/// A step line from the link: an English key with `{name}` and `{what}` (a key of its own,
+/// translated on its own) to fill in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStepLine {
+    pub key: String,
+    pub name: Option<String>,
+    pub what: Option<String>,
+}
+
+impl LiveStepLine {
+    /// The line as shown, translated.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let name = self.name.clone().unwrap_or_default();
+        let what = self.what.as_deref().map(|w| tl!(w).to_owned()).unwrap_or_default();
+        crate::i18n::fmt(tl!(&self.key), &[("name", &name), ("what", &what)])
+    }
+}
+
+/// What a link that takes no steps says for a whole-document change.
+pub const STEP_UNAVAILABLE_TEXT: &str = "This change can't be made while others edit in this window.";
+
 /// How an edit runs while live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveGate {
@@ -64,6 +86,9 @@ pub enum LiveGate {
     Free,
     /// Page content: the link runs it under the page locks ([`LiveLink::run_content`]).
     Ordered,
+    /// A whole-document step: the link runs it under the room's step lock
+    /// ([`LiveLink::run_step`]).
+    Step,
     /// Not now, with the reason for the person (never live, another editor's page, offline).
     Refused(String),
 }
@@ -79,7 +104,8 @@ pub enum CommandClass {
     NotShared,
     /// Pages that bring content of their own (insert from file, replace, paste).
     NewPages,
-    /// Never live, for this reason.
+    /// A whole-document step (lane P1); `LiveRefusal` is today's reason, shown only while the
+    /// room takes no steps.
     Never(LiveRefusal),
 }
 
@@ -109,15 +135,7 @@ pub fn command_class(id: &str) -> Option<CommandClass> {
         | "prepress.hairlines" => ContentAll,
         "comment.attach" | "edit.attach" => NotShared,
         "page.insert" | "page.replace" | "page.paste" => NewPages,
-        "protect.password"
-        | "protect.remove"
-        | "protect.remove_hidden"
-        | "redact.sanitize"
-        | "standards.pdfa"
-        | "optimize.reduce"
-        | "optimize.advanced"
-        | "actions.distribution"
-        | "actions.optimize_scans" => Never(R::WholeFile),
+        "protect.password" | "protect.remove" | "protect.remove_hidden" | "redact.sanitize" | "standards.pdfa" => Never(R::WholeFile),
         "redact.apply" => Never(R::Redaction),
         "form.flatten" => Never(R::FlattenFields),
         "a11y.autotag" | "a11y.alt_text" | "a11y.autotag_fields" => Never(R::Tags),
@@ -232,6 +250,16 @@ pub trait LiveLink {
     fn not_editable(&self) -> Option<String>;
     /// Run a page content edit under its pages' locks; Err(why) when it can't start.
     fn run_content(&mut self, edit: Edit) -> Result<(), String>;
+    /// Run a whole-document step under the room's step lock (lane P1); Err(why) when it can't
+    /// start.
+    fn run_step(&mut self, _edit: Edit) -> Result<(), String> {
+        Err(STEP_UNAVAILABLE_TEXT.to_owned())
+    }
+    /// The step line: this window's own step, another editor's that pauses it, or a change
+    /// loading; `None` when there is none.
+    fn step_line(&self) -> Option<LiveStepLine> {
+        None
+    }
     /// Delete pages (indices in this window's order) as tombstones.
     fn delete_pages(&mut self, pages: &[usize]);
     /// Bring back what a notice was about.
@@ -465,6 +493,13 @@ impl PdfCraftApp {
                 self.notify(tl!(&why).to_owned());
                 Some(false)
             }
+            LiveGate::Step => match link.run_step(edit.clone()) {
+                Ok(()) => Some(true),
+                Err(why) => {
+                    self.notify(tl!(&why).to_owned());
+                    Some(false)
+                }
+            },
             LiveGate::Ordered => match link.run_content(edit.clone()) {
                 Ok(()) => Some(true),
                 Err(why) => {
@@ -548,9 +583,18 @@ impl PdfCraftApp {
             return;
         }
         let line = link.line().text();
+        let step = link.step_line().map(|l| l.text());
         let peers = link.peers();
         let t = crate::theme::Tokens::get(ui.ctx());
         egui::Panel::bottom("live-bar").resizable(false).show(ui, |ui| {
+            // The step bar: who is changing what (or this window's own change), in words, with
+            // nothing greyed and nothing taking focus (step design 4.2, 4.3).
+            if let Some(step) = &step {
+                ui.horizontal(|ui| {
+                    let r = ui.label(egui::RichText::new(format!("⏳ {step}")).color(t.text).strong());
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, step));
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&line).color(t.text_muted));
                 for p in &peers {
@@ -660,6 +704,7 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct Seen {
         pub content: Vec<Edit>,
+        pub steps: Vec<Edit>,
         pub deleted: Vec<Vec<usize>>,
         pub restored: Vec<u64>,
         pub here: Vec<LiveHere>,
@@ -684,6 +729,10 @@ pub(crate) mod fake {
         pub save_line: Option<String>,
         /// The pages' live ids in this window's order (empty: ids not known).
         pub ids: Rc<RefCell<Vec<String>>>,
+        /// The room takes no steps: whole-document changes show today's reasons.
+        pub steps_off: bool,
+        /// The step line shown.
+        pub step: Option<LiveStepLine>,
     }
 
     impl FakeLink {
@@ -701,6 +750,8 @@ pub(crate) mod fake {
                 held: None,
                 save_line: None,
                 ids: Rc::default(),
+                steps_off: false,
+                step: None,
             }
         }
     }
@@ -722,15 +773,16 @@ pub(crate) mod fake {
             }
             match pdfcraft_engine::live_scope(edit) {
                 pdfcraft_engine::LiveClass::Ordered { .. } => LiveGate::Ordered,
-                pdfcraft_engine::LiveClass::Refused(r) => LiveGate::Refused(r.text().to_owned()),
+                pdfcraft_engine::LiveClass::Refused(r) if self.steps_off => LiveGate::Refused(r.text().to_owned()),
+                pdfcraft_engine::LiveClass::Refused(_) => LiveGate::Step,
                 _ => LiveGate::Free,
             }
         }
         fn command_refusal(&self, class: CommandClass, pages: &[usize]) -> Option<String> {
             match class {
-                CommandClass::Never(r) => Some(r.text().to_owned()),
-                CommandClass::NotShared => Some("not shared".into()),
-                CommandClass::NewPages => Some("new pages".into()),
+                CommandClass::Never(r) => self.steps_off.then(|| r.text().to_owned()),
+                CommandClass::NotShared => self.steps_off.then(|| "not shared".into()),
+                CommandClass::NewPages => self.steps_off.then(|| "new pages".into()),
                 CommandClass::Content | CommandClass::ContentAll => self.busy.iter().find(|(p, _)| pages.contains(p)).map(|(_, why)| why.clone()),
             }
         }
@@ -740,6 +792,13 @@ pub(crate) mod fake {
         fn run_content(&mut self, edit: Edit) -> Result<(), String> {
             self.seen.borrow_mut().content.push(edit);
             Ok(())
+        }
+        fn run_step(&mut self, edit: Edit) -> Result<(), String> {
+            self.seen.borrow_mut().steps.push(edit);
+            Ok(())
+        }
+        fn step_line(&self) -> Option<LiveStepLine> {
+            self.step.clone()
         }
         fn delete_pages(&mut self, pages: &[usize]) {
             self.seen.borrow_mut().deleted.push(pages.to_vec());
@@ -826,13 +885,63 @@ mod tests {
         }
     }
 
-    /// Commands that are never live, and page content another editor holds, are greyed out with
-    /// the reason (the tooltip and the notice when run anyway); the rest stay on.
+    /// No command is greyed out for being live (lane P1): whole-document changes stay on and
+    /// run as steps; copies (Reduce file size, Optimize, the Action Wizard) are not live changes.
+    #[test]
+    fn live_greys_no_whole_document_command_when_the_room_takes_steps() {
+        let (app, _, _) = app_with(FakeLink::new);
+        for id in [
+            "protect.password",
+            "protect.remove",
+            "protect.remove_hidden",
+            "redact.sanitize",
+            "redact.apply",
+            "standards.pdfa",
+            "form.flatten",
+            "a11y.autotag",
+            "tools.document_js",
+            "measure.scale",
+            "comment.attach",
+            "page.insert",
+            "page.replace",
+        ] {
+            assert_eq!(app.live_command_refusal(spec(id)), None, "{id} is not greyed out");
+        }
+        for id in ["optimize.reduce", "optimize.advanced", "actions.distribution", "actions.optimize_scans"] {
+            assert_eq!(command_class(id), None, "{id} writes a copy: not a live change");
+        }
+    }
+
+    /// A whole-document edit goes to the link as a step, never to the engine directly; the step
+    /// line shows in words.
+    #[test]
+    fn a_whole_document_edit_runs_as_a_step() {
+        let (mut app, doc, (seen, _)) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.step = Some(LiveStepLine {
+                key: "{name} is changing {what}… Your changes continue in a moment.".into(),
+                name: Some("Bob".into()),
+                what: Some("the pages".into()),
+            });
+            link
+        });
+        let generation = app.session.get(doc).unwrap().edit_generation();
+        assert!(app.apply_edit(Edit::Sanitize));
+        assert_eq!(seen.borrow().steps, [Edit::Sanitize]);
+        assert_eq!(app.session.get(doc).unwrap().edit_generation(), generation, "the link runs it under the step lock");
+        let line = app.live_link.as_ref().unwrap().step_line().unwrap().text();
+        assert!(line.contains("Bob") && line.contains("the pages"), "{line}");
+    }
+
+    /// Commands a room that takes no steps cannot share, and page content another editor holds,
+    /// are greyed out with today's reason (the tooltip and the notice when run anyway); the rest
+    /// stay on.
     #[test]
     fn live_greys_refused_and_busy_commands_with_their_reason() {
         let (mut app, _, _) = app_with(|doc| {
             let mut link = FakeLink::new(doc);
             link.busy = vec![(0, "Bob is editing page 1".into())];
+            link.steps_off = true;
             link
         });
         let protect = spec("protect.password");
@@ -851,7 +960,11 @@ mod tests {
     /// ordered queue, not the engine; a page delete becomes the link's tombstone.
     #[test]
     fn live_edits_are_gated_routed_and_deleted_as_tombstones() {
-        let (mut app, doc, (seen, _)) = app_with(FakeLink::new);
+        let (mut app, doc, (seen, _)) = app_with(|doc| {
+            let mut link = FakeLink::new(doc);
+            link.steps_off = true;
+            link
+        });
         let generation = app.session.get(doc).unwrap().edit_generation();
         let pages = app.session.get(doc).unwrap().info.pages.len();
         assert!(app.apply_edit(Edit::DeletePages { pages: vec![0] }));

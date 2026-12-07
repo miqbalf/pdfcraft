@@ -155,9 +155,12 @@ impl WebLive {
             relay_on_page_host(&message.relay_url).map_err(|e| (e, false))?;
             let blobs = blob_routes(&message.file_url, &message.room, message.ticket()).map_err(|e| (e, false))?;
             let schema = pdfcraft_live::schema();
-            let hub = WebHub::connect_as(&message.relay_url, message.ticket(), None, Some(&schema)).map_err(|e| (e.to_string(), false))?;
+            let hub = WebHub::connect_with_caps(&message.relay_url, message.ticket(), None, Some(&schema), crate::live_ticket::JOIN_CAPS)
+                .map_err(|e| (e.to_string(), false))?;
             let url = message.relay_url.clone();
-            let mut hub = Handover::new(hub, move |r: &craft_collab::Reopen<'_>| WebHub::connect_as(&url, r.ticket, r.applied, Some(&schema)));
+            let mut hub = Handover::new(hub, move |r: &craft_collab::Reopen<'_>| {
+                WebHub::connect_with_caps(&url, r.ticket, r.applied, Some(&schema), crate::live_ticket::JOIN_CAPS)
+            });
             // Something arrived: draw a frame now, with no input (the link is pumped from `logic`).
             let wake = craft_collab::Wake::default();
             let ctx = self.ctx.clone();

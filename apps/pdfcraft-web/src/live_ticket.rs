@@ -11,6 +11,10 @@ use craft_web_host::live::{LiveError, LiveStatus as HostStatus};
 use pdfcraft_live::{Access, LiveStatus};
 use sha2::Digest as _;
 
+/// The capabilities this page names in its join: it takes part in exclusive steps (pauses for
+/// another editor's, reads the step codes, listens for `room_caps`). An older relay ignores them.
+pub const JOIN_CAPS: &[&str] = &[craft_collab::CAP_STEPS];
+
 /// The window's end when the page sends a `live` message for another room after the join.
 pub const RESTARTED: &str = "The live session was restarted. Reopen the file.";
 /// The window's end when the page's refreshed ticket for the room gives less access.
@@ -246,6 +250,12 @@ pub fn host_status(status: &LiveStatus) -> (HostStatus, Option<String>) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_joins_naming_the_steps_capability() {
+        assert_eq!(JOIN_CAPS, [craft_collab::CAP_STEPS]);
+        assert!(pdfcraft_live::schema().starts_with("pdfcraft/1_"));
+    }
 
     fn ticket(claims: &str) -> String {
         format!("{}.c2lnbmF0dXJl", URL_SAFE_NO_PAD.encode(claims))

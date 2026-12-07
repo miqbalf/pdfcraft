@@ -8,7 +8,7 @@ use craft_collab::Hub;
 use pdfcraft_engine::{DocId, Edit};
 use pdfcraft_live::{CONTENT_IN_PO_TEXT, Gate, LiveStatus, NOT_SHARED_TEXT, PdfLive, PdfPos, Peer, Presence, Tomb};
 use pdfcraft_ui_egui::PdfCraftApp;
-use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveTick};
+use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveStepLine, LiveTick};
 
 /// The `/NM` prefix of a comment made live (`craft-live:<hex>`).
 const NM_PREFIX: &str = "craft-live:";
@@ -108,6 +108,13 @@ impl<H: Hub> LiveLink for Linked<H> {
             });
             self.notices.push(LiveNotice { text: n.text, restore });
         }
+        // A step ended live editing here (protection changed, a change that does not load): the
+        // window keeps the document for one person and says why.
+        if let Some(why) = self.live.step_ended().map(str::to_owned) {
+            self.live.end(&mut app.session, "step");
+            app.notify(pdfcraft_ui_egui::i18n::t(&why).to_owned());
+            return LiveTick { keep: false, changed: true };
+        }
         LiveTick { keep: true, changed }
     }
 
@@ -118,6 +125,7 @@ impl<H: Hub> LiveLink for Linked<H> {
         match self.live.gate(edit) {
             Gate::Free => LiveGate::Free,
             Gate::Ordered => LiveGate::Ordered,
+            Gate::Step { .. } => LiveGate::Step,
             Gate::Refused(why) => LiveGate::Refused(why),
             _ => LiveGate::Refused(NOT_SHARED_TEXT.to_owned()),
         }
@@ -125,9 +133,10 @@ impl<H: Hub> LiveLink for Linked<H> {
 
     fn command_refusal(&self, class: CommandClass, pages: &[usize]) -> Option<String> {
         match class {
-            CommandClass::Never(r) => Some(r.text().to_owned()),
-            CommandClass::NotShared => Some(NOT_SHARED_TEXT.to_owned()),
-            CommandClass::NewPages => Some(CONTENT_IN_PO_TEXT.to_owned()),
+            // Whole-document changes run as steps: greyed out only while the room takes none.
+            CommandClass::Never(r) => self.live.step_class_refusal(r.text()),
+            CommandClass::NotShared => self.live.step_class_refusal(NOT_SHARED_TEXT),
+            CommandClass::NewPages => self.live.step_class_refusal(CONTENT_IN_PO_TEXT),
             CommandClass::Content | CommandClass::ContentAll => {
                 if self.live.content_pending() {
                     return Some(pdfcraft_live::content::BUSY_TEXT.to_owned());
@@ -143,6 +152,14 @@ impl<H: Hub> LiveLink for Linked<H> {
 
     fn run_content(&mut self, edit: Edit) -> Result<(), String> {
         self.live.run_content(edit)
+    }
+
+    fn run_step(&mut self, edit: Edit) -> Result<(), String> {
+        self.live.run_step(edit)
+    }
+
+    fn step_line(&self) -> Option<LiveStepLine> {
+        self.live.step_line().map(|l| LiveStepLine { key: l.key.to_owned(), name: l.name, what: l.what.map(str::to_owned) })
     }
 
     fn delete_pages(&mut self, pages: &[usize]) {
