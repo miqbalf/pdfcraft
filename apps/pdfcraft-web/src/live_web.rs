@@ -278,6 +278,15 @@ impl LiveLink for WebLive {
                 },
             }
         }
+        // A signed or certified file is never edited live (the worker refuses it): with no
+        // session yet, the live line says so instead of "Connecting…".
+        if self.inner.is_none()
+            && self.ended.is_none()
+            && app.views.iter().any(|v| app.session.get(v.id).is_some_and(pdfcraft_engine::Document::is_signed))
+        {
+            self.ended = Some(pdfcraft_live::gate::SIGNED_NOT_LIVE_TEXT.to_owned());
+            changed = true;
+        }
         if let Some(inner) = self.inner.as_mut() {
             let tick = inner.frame(app);
             changed |= tick.changed;
