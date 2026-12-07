@@ -277,6 +277,11 @@ impl LiveLink for WebLive {
         if let Some(inner) = self.inner.as_mut() {
             let tick = inner.frame(app);
             changed |= tick.changed;
+            // The session ended inside (a step ended live editing here): this page goes on alone.
+            if !tick.keep {
+                self.inner = None;
+                self.on.set(false);
+            }
         }
         self.report();
         LiveTick { keep: true, changed }
@@ -296,6 +301,14 @@ impl LiveLink for WebLive {
 
     fn run_content(&mut self, edit: Edit) -> Result<(), String> {
         self.inner.as_mut().ok_or_else(|| lt::SAVE_OFF_AFTER_FAILED_JOIN.to_owned())?.run_content(edit)
+    }
+
+    fn run_step(&mut self, edit: Edit) -> Result<(), String> {
+        self.inner.as_mut().ok_or_else(|| lt::SAVE_OFF_AFTER_FAILED_JOIN.to_owned())?.run_step(edit)
+    }
+
+    fn step_line(&self) -> Option<pdfcraft_ui_egui::live_view::LiveStepLine> {
+        self.inner.as_ref()?.step_line()
     }
 
     fn delete_pages(&mut self, pages: &[usize]) {

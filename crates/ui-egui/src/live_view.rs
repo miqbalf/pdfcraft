@@ -79,9 +79,6 @@ impl LiveStepLine {
 /// Save of a window whose live session ended because the shared file changed under it.
 pub const LEFT_LIVE_SAVE_TEXT: &str = "This copy is out of date: the shared file was changed while you were editing live. Save doesn't write over it. Open the file again to go on, or use Save As to keep this copy.";
 
-/// What a link that takes no steps says for a whole-document change.
-pub const STEP_UNAVAILABLE_TEXT: &str = "This change can't be made while others edit in this window.";
-
 /// How an edit runs while live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveGate {
@@ -255,14 +252,12 @@ pub trait LiveLink {
     fn run_content(&mut self, edit: Edit) -> Result<(), String>;
     /// Run a whole-document step under the room's step lock (lane P1); Err(why) when it can't
     /// start.
-    fn run_step(&mut self, _edit: Edit) -> Result<(), String> {
-        Err(STEP_UNAVAILABLE_TEXT.to_owned())
-    }
+    /// Required, with no default: a link that wraps another must hand steps on (a default
+    /// that refused them made the web page refuse every whole-document command, GO-GD).
+    fn run_step(&mut self, edit: Edit) -> Result<(), String>;
     /// The step line: this window's own step, another editor's that pauses it, or a change
     /// loading; `None` when there is none.
-    fn step_line(&self) -> Option<LiveStepLine> {
-        None
-    }
+    fn step_line(&self) -> Option<LiveStepLine>;
     /// Delete pages (indices in this window's order) as tombstones.
     fn delete_pages(&mut self, pages: &[usize]);
     /// Bring back what a notice was about.
