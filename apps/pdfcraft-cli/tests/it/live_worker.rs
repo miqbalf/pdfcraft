@@ -905,3 +905,63 @@ async fn run(room: &mut Room<MemHub, PdfService>, alice: &mut Editor, clock: &Te
     }
     panic!("the room never got there");
 }
+
+// ---- whole-document steps (lane P1) -----------------------------------------------------------
+
+/// `state` with the room moved to base file `bytes` (inline), as a step of peer space 77 writes it.
+fn with_base(state: &[u8], bytes: &[u8], rewrite: bool, last: bool) -> Vec<u8> {
+    let base = pdfcraft_live::BaseValue {
+        generation: 1,
+        sha256: pagepack::sha256_hex(bytes),
+        size: bytes.len() as u64,
+        inline: Some(bytes.to_vec()),
+        kind: "document".into(),
+        by: "bob".into(),
+        rewrite,
+        last,
+    };
+    let mut d = PdfDoc::from_state(state).expect("state");
+    d.set_client(77).expect("space");
+    d.write(&[Write::Key { root: RootName::Doc, id: "base".into(), key: "v".into(), value: base.value() }]).expect("write");
+    d.state()
+}
+
+#[test]
+fn a_step_base_is_saved_with_the_room_landed_on_it() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let moved = pages_pdf(1, "Moved", "");
+    let state = with_base(&rig.checkpoint(), &moved, false, false);
+    let bytes = rig.save(&state);
+    assert!(bytes.starts_with(&moved), "the save is an update of the new base");
+    assert!(rendered_text(&bytes, 0).contains("Moved"));
+}
+
+#[test]
+fn after_a_purge_the_file_is_written_whole() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let moved = pages_pdf(1, "Clean", "");
+    let state = with_base(&rig.checkpoint(), &moved, true, false);
+    let bytes = rig.save(&state);
+    assert!(!bytes.starts_with(&moved), "written whole, not appended");
+    assert_eq!(bytes.windows(5).filter(|w| w == b"%%EOF").count(), 1, "one revision only");
+    assert!(rendered_text(&bytes, 0).contains("Clean"));
+}
+
+#[test]
+fn a_final_step_is_written_as_it_is_and_a_signed_base_never() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let protected_file = protected();
+    let state = with_base(&rig.checkpoint(), &protected_file, true, true);
+    assert_eq!(rig.save(&state), protected_file, "the protected file as the step made it");
+    let mut rig = Rig::new(base(1), Arc::default());
+    let state = with_base(&rig.checkpoint(), &signed_pdf(), false, false);
+    assert!(rig.worker.save(&state, NAME).is_err(), "a signed base is never saved over the file");
+}
+
+#[test]
+fn the_service_names_the_schema_and_saves_steps() {
+    let s = service_with(Arc::default());
+    assert_eq!(s.schema(), pdfcraft_live::schema());
+    assert!(s.schema().starts_with("pdfcraft/1_"));
+    assert!(s.saves_steps());
+}

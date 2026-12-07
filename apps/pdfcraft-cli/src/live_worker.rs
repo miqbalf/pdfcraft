@@ -279,6 +279,8 @@ fn short(sha: &str) -> &str {
 struct Plan {
     snap: Snapshot,
     installs: BTreeMap<String, String>,
+    /// The base file the room names (lane P1): `None` for the pinned file.
+    base: Option<pdfcraft_live::BaseValue>,
 }
 
 /// The package each page of `snap` carries, by page id, and the packages that needs (deleted
@@ -286,6 +288,13 @@ struct Plan {
 fn packages_of(snap: &Snapshot) -> (BTreeMap<String, String>, Vec<Package>) {
     let mut installs = BTreeMap::new();
     let mut needed: Vec<Package> = Vec::new();
+    // The base file of a whole-document step travels like a package.
+    if let Some(b) = pdfcraft_live::base_of(snap)
+        && b.inline.as_ref().is_none_or(|i| pagepack::sha256_hex(i) == b.sha256)
+        && let Ok(size) = usize::try_from(b.size)
+    {
+        needed.push(Package { sha256: b.sha256.clone(), size, inline: b.inline.map(Arc::new) });
+    }
     for (id, e) in &snap.pages {
         let Some(p) = package_of(e) else { continue };
         installs.insert(id.clone(), p.sha256.clone());
@@ -299,7 +308,7 @@ fn packages_of(snap: &Snapshot) -> (BTreeMap<String, String>, Vec<Package>) {
 /// The plan for `snap`, and the packages it needs.
 fn plan_of(snap: &Snapshot) -> (Plan, Vec<Package>) {
     let (installs, needed) = packages_of(snap);
-    (Plan { snap: snap.clone(), installs }, needed)
+    (Plan { snap: snap.clone(), installs, base: pdfcraft_live::base_of(snap) }, needed)
 }
 
 /// The pages of `installs` whose package is one of `missing`.
@@ -340,12 +349,14 @@ pub struct PdfService {
     pub seed_cap: usize,
     /// The first wait after a failed blob fetch.
     pub retry_first: Duration,
+    /// [`pdfcraft_live::schema`], named on every connection.
+    pub schema: String,
 }
 
 impl PdfService {
     #[must_use]
     pub fn new(blobs: Arc<dyn BlobFetch>) -> PdfService {
-        PdfService { blobs, seed_cap: MAX_SEED_BYTES, retry_first: RETRY_FIRST }
+        PdfService { blobs, seed_cap: MAX_SEED_BYTES, retry_first: RETRY_FIRST, schema: pdfcraft_live::schema() }
     }
 }
 
@@ -494,6 +505,16 @@ impl DocumentService for PdfService {
     fn pinned_base(&self) -> bool {
         true
     }
+
+    /// The editors' schema (`pdfcraft/1_<build>`), so the relay pins the room to it.
+    fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Saves whole-document steps (lane P1): the room's base file and what is landed on it.
+    fn saves_steps(&self) -> bool {
+        true
+    }
 }
 
 impl<H: Hub> PdfWorkerDoc<H> {
@@ -574,9 +595,23 @@ impl<H: Hub> PdfWorkerDoc<H> {
         }
     }
 
+    /// The bytes of the base `plan` names: the pinned file, or a whole-document step's base
+    /// (fetched, checked, and never a signed or password-protected one: the e-sign rule).
+    fn base_bytes(&self, plan: &Plan, blobs: &Blobs) -> Result<Arc<Vec<u8>>, String> {
+        let Some(b) = &plan.base else { return Ok(self.base.clone()) };
+        let bytes = blobs.held.get(&b.sha256).cloned().ok_or_else(|| "the room's base file is not here yet".to_owned())?;
+        if !b.last && !pdfcraft_live::docstep::base_allowed(&bytes) {
+            return Err("the room's base file is signed or needs a password; it is not saved".into());
+        }
+        if self.session.get(self.doc).is_some_and(pdfcraft_engine::Document::is_signed) {
+            return Err("the file is signed; a new base is never written over it".into());
+        }
+        Ok(bytes)
+    }
+
     /// The base with `plan` landed on it: the object graph a save writes.
-    fn landed(&self, plan: &Plan, blobs: &Blobs) -> Result<pdfcraft_cos::Document, String> {
-        let mut doc = pdfcraft_cos::Document::open(self.base.clone()).map_err(|e| format!("the base does not open: {e}"))?;
+    fn landed(&self, plan: &Plan, blobs: &Blobs, base: &Arc<Vec<u8>>) -> Result<pdfcraft_cos::Document, String> {
+        let mut doc = pdfcraft_cos::Document::open(base.clone()).map_err(|e| format!("the base does not open: {e}"))?;
         let landing = land_all(&mut doc, &plan.snap, &mut Refs::default())?;
         for f in &landing.failed {
             log::warn!("live-worker: doc:{}: {f}", self.room);
@@ -612,6 +647,20 @@ fn append(prev: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Res
     if !bytes.starts_with(prev) {
         return Err("the save was not an incremental update of the file".into());
     }
+    Ok(bytes)
+}
+
+/// `want` laid over the base `base` and written whole (no earlier revision kept), through the
+/// engine's own full save; the bytes are checked to open again.
+fn rewrite(base: &Arc<Vec<u8>>, want: &pdfcraft_cos::Document, name: &str) -> Result<Arc<Vec<u8>>, String> {
+    let mut session = Session::new();
+    session.set_javascript(false);
+    let id = session.open(name, None, base.clone(), None).map_err(|e| format!("the base does not open: {e}"))?;
+    session
+        .apply_remote(id, &[RemoteScope::Full], |ed| ed.cos_mut().overlay_changes_from(want).map_err(|e| EditError::Invalid(e.to_string())))
+        .map_err(|e| format!("the shared state did not land: {e}"))?;
+    let bytes = session.save_full_bytes(id).map_err(|e| e.to_string())?;
+    session.check_save(id, &bytes).map_err(|e| format!("the written PDF does not open again: {e}"))?;
     Ok(bytes)
 }
 
@@ -678,9 +727,24 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
             // Nothing changed since the last write: nothing is appended.
             return Ok(last.bytes.to_vec());
         }
-        let want = self.landed(&plan, &blobs)?;
+        let base = self.base_bytes(&plan, &blobs)?;
+        // A final step (protection changed): its file is written as it is.
+        if plan.base.as_ref().is_some_and(|b| b.last) {
+            log::info!("live-worker: doc:{}: the protection changed; the file is written as the step made it", self.room);
+            *last = Saved { plan, bytes: base.clone() };
+            return Ok(base.to_vec());
+        }
+        let want = self.landed(&plan, &blobs, &base)?;
         drop(blobs);
-        let bytes = append(&last.bytes, &want, name)?;
+        let same_base = last.plan.base.as_ref().map(|b| &b.sha256) == plan.base.as_ref().map(|b| &b.sha256);
+        let bytes = if plan.base.as_ref().is_some_and(|b| b.rewrite) {
+            // What a redaction or a sanitize removed must be in no earlier revision.
+            rewrite(&base, &want, name)?
+        } else if same_base {
+            append(&last.bytes, &want, name)?
+        } else {
+            append(&base, &want, name)?
+        };
         log::info!("live-worker: doc:{}: PDF written, state {} bytes, file {} bytes", self.room, state.len(), bytes.len());
         *last = Saved { plan, bytes: bytes.clone() };
         Ok(bytes.to_vec())
