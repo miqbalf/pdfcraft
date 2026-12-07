@@ -100,6 +100,15 @@ pub const FRAME: usize = 1024 * 1024;
 /// What one update may fill on the wire: the frame less a margin.
 pub const WIRE_LIMIT: usize = FRAME - FRAME / 16;
 
+/// The compile-time `PDFCRAFT_LIVE_BUILD`, kept in the binary as a literal. With the id only in
+/// [`schema`], an optimised build may fold a short id into immediate values, and the release
+/// workflow, which greps the desktop binaries for the id, then refuses a correct build.
+#[used]
+static LIVE_BUILD: &str = match option_env!("PDFCRAFT_LIVE_BUILD") {
+    Some(id) => id,
+    None => "",
+};
+
 /// The relay's schema string for this build: `pdfcraft/1_<build>`. The family stays `pdfcraft/1`
 /// although the `doc` root is new (lane P1): the relay admits every build of a family, so older
 /// editors and workers keep editing in a room with newer ones. Steps need the same full string in
@@ -109,7 +118,7 @@ pub const WIRE_LIMIT: usize = FRAME - FRAME / 16;
 /// never mixes builds.
 #[must_use]
 pub fn schema() -> String {
-    let build: String = option_env!("PDFCRAFT_LIVE_BUILD").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+    let build: String = std::hint::black_box(LIVE_BUILD).chars().filter(char::is_ascii_alphanumeric).take(40).collect();
     let build = if build.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { build };
     format!("pdfcraft/1_{build}")
 }
