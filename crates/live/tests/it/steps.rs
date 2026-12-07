@@ -199,8 +199,22 @@ fn a_large_base_travels_through_the_blob_store() {
     settle(&mut peers, &relay);
     let base = base_of(peers[2].live.replica().expect("replica").view()).expect("base");
     assert!(base.inline.is_none(), "too large to go inline");
-    assert!(store.contains(&base.sha256));
+    // Only what the step appended to the file goes up (review I7), not the whole file.
+    let seg = base.chain.last().expect("a chained base");
+    assert!(!seg.full && store.contains(&seg.sha256));
+    assert!(!store.contains(&base.sha256), "the whole file is never uploaded");
+    assert!(seg.size < base.size);
     assert_eq!(bytes_of(&peers[2]), bytes_of(&peers[1]));
+    // A second step chains on; a window that joins later puts the file together.
+    peers[1].live.run_step(attach("more.bin", 300 * 1024)).expect("step");
+    settle(&mut peers, &relay);
+    assert_eq!(base_of(peers[2].live.replica().expect("replica").view()).expect("base").chain.len(), 2);
+    let pinned = Arc::new(fixture(1));
+    let mut late = Peer::join_with(&relay, "late", &pinned, &["steps"]);
+    late.live.set_blob_client(Box::new(store.client()));
+    peers.push(late);
+    settle(&mut peers, &relay);
+    assert_eq!(bytes_of(&peers[3]), bytes_of(&peers[1]));
 }
 
 #[test]
@@ -249,7 +263,13 @@ fn a_window_that_ignores_the_base_still_shows_the_new_pages() {
     peers[1].live.run_step(insert).expect("step");
     settle(&mut peers, &relay);
     let mut snap = peers[2].live.replica().expect("replica").view().clone();
+    // An older build reads neither the doc root nor a package's base.
     snap.doc.clear();
+    for e in snap.pages.values_mut() {
+        if let Some(serde_json::Value::Object(c)) = e.get_mut("content") {
+            c.remove("base");
+        }
+    }
     let mut old = pdfcraft_cos::Document::open(Arc::new(fixture(2))).expect("the pinned file");
     pdfcraft_live::land_all(&mut old, &snap, &mut pdfcraft_live::Refs::default()).expect("lands");
     pdfcraft_live::install_packages(&mut old, &snap, &mut |_| None).expect("the packages travel inline");
@@ -300,33 +320,199 @@ fn page_text(p: &Peer, page: usize) -> String {
     out.text.map(|t| t.plain_text()).unwrap_or_default()
 }
 
-/// C1: another editor's page edit that reaches this window in the same pump as the drain is on
-/// the page before the step runs, and survives a step that rewrites that page.
+/// C1 (the reviewer's red sequence): Bob's page edit is fully out while Alice does not pump;
+/// Alice asks for Flatten fields without pumping; Bob and the service answer the pause; one
+/// Alice pump then brings Bob's edit and the drain together. Both stand everywhere.
 #[test]
 fn a_step_never_runs_on_stale_pages() {
     let (relay, mut peers) = step_room(2, 1);
     assert!(peers[1].apply(Edit::SetFieldValue { name: "name".into(), value: pdfcraft_engine::FieldValue::Text("Ann".into()) }));
     settle(&mut peers, &relay);
-    // Alice asks; Bob edits page 1 meanwhile and is answered before Alice pumps again, so
-    // Bob's edit and Alice's drain reach her together.
-    peers[1].live.run_step(Edit::Flatten { comments: false, fields: true }).expect("step");
     peers[2].live.run_content(text_line(0, "BobWasHere")).expect("runs");
     for _ in 0..30 {
         peers[2].pump();
         peers[0].pump();
     }
+    assert!(!peers[2].live.content_pending(), "Bob's edit is fully out");
+    peers[1].live.run_step(Edit::Flatten { comments: false, fields: true }).expect("step");
+    for _ in 0..10 {
+        peers[2].pump();
+        peers[0].pump();
+    }
+    peers[1].pump();
     for _ in 0..20 {
         settle(&mut peers, &relay);
         if peers.iter().all(|p| !p.live.content_pending()) {
             break;
         }
     }
-    settle(&mut peers, &relay);
     assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "the step ran");
     for p in &peers[1..] {
         let t = page_text(p, 0);
         assert!(t.contains("BobWasHere") && t.contains("Ann"), "Bob's edit and the step both stand: {t:?} {:?}", p.notices);
     }
+}
+
+/// R1 and N2: Carol sits in a text box on page 1 and Bob's page edit there waits for her; Alice
+/// flattens the form. Carol's idle hold does not stall the room, the step runs, and Bob's edit,
+/// which got the page only around the step, lands on the step's page: never the other way round.
+#[test]
+fn a_page_edit_waiting_for_its_lock_never_undoes_a_step() {
+    let (relay, mut peers) = step_room(3, 1);
+    assert!(peers[1].apply(Edit::SetFieldValue { name: "name".into(), value: pdfcraft_engine::FieldValue::Text("Ann".into()) }));
+    settle(&mut peers, &relay);
+    let page = peers[3].live.page_order()[0].clone();
+    // Carol takes page 1; Bob, who has not heard of it yet, asks for it too and waits.
+    peers[3].live.begin_editing(&page).expect("Carol takes page 1");
+    for _ in 0..5 {
+        peers[3].pump();
+        peers[0].pump();
+    }
+    peers[2].live.run_content(text_line(0, "BobLate")).expect("queues");
+    for _ in 0..5 {
+        peers[2].pump();
+        peers[3].pump();
+        peers[0].pump();
+    }
+    assert!(peers[2].live.content_pending(), "Bob waits for Carol's page");
+    peers[1].live.run_step(Edit::Flatten { comments: false, fields: true }).expect("step");
+    for _ in 0..20 {
+        settle(&mut peers, &relay);
+        if peers.iter().all(|p| !p.live.content_pending()) {
+            break;
+        }
+    }
+    assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "Carol's idle box did not stop the step: {:?}", peers[1].notices);
+    for p in &peers[1..] {
+        let t = page_text(p, 0);
+        assert!(t.contains("Ann"), "the step stands: {t:?}");
+        assert!(
+            t.contains("BobLate") || p.notices.iter().any(|n| n.text == pdfcraft_live::docstep::EDIT_SUPERSEDED),
+            "Bob's edit lands or he is told: {t:?}"
+        );
+    }
+}
+
+/// N1: a page deleted before a step that removes nothing for good (Remove hidden ▸ Metadata)
+/// can still be restored, and its comments keep their text.
+#[test]
+fn a_non_content_step_purges_nothing_deleted_before() {
+    let (relay, mut peers) = step_room(2, 2);
+    assert!(peers[2].apply(note(1, 20.0, "on page two")));
+    settle(&mut peers, &relay);
+    let gone = peers[2].live.page_order()[1].clone();
+    peers[2].live.delete_pages(vec![gone.clone()]);
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].page_count(), 1);
+    peers[1].live.run_step(Edit::RemoveHidden { which: vec![Hidden::Metadata] }).expect("step");
+    settle(&mut peers, &relay);
+    assert!(base_of(peers[2].live.replica().expect("replica").view()).is_some(), "the step ran");
+    peers[2].live.restore(pdfcraft_live::Tomb { root: pdfcraft_live::RootName::Pages, id: gone });
+    settle(&mut peers, &relay);
+    assert_eq!(peers[1].page_count(), 2, "the page comes back");
+    assert_eq!(peers[1].annots_on(1), 1, "with its comment");
+}
+
+/// I7: a 60-page document with an embedded font and a picture on every page, measured
+/// (run by hand: `--ignored --nocapture`).
+#[test]
+#[ignore = "measurement"]
+fn measure_steps_on_a_large_document() {
+    let relay = MemRelay::with_steps();
+    let bytes = Arc::new(large_pdf(60));
+    let mut peers = vec![Peer::join_with(&relay, craft_live::SERVICE_UID, &bytes, &["step"])];
+    for i in 0..2 {
+        peers.push(Peer::join_with(&relay, &format!("user{i}"), &bytes, &["steps"]));
+    }
+    let store = MemBlobs::new();
+    for p in &mut peers {
+        p.live.set_blob_client(Box::new(store.client()));
+    }
+    settle(&mut peers, &relay);
+    eprintln!("MEASURE file {} bytes, {} pages", bytes.len(), peers[1].page_count());
+    for (name, edit) in [
+        ("attachment", attach("m.bin", 1000)),
+        ("autotag", Edit::AutoTagText),
+        ("remove comments", Edit::RemoveHidden { which: vec![Hidden::Comments] }),
+    ] {
+        let t = std::time::Instant::now();
+        peers[1].live.run_step(edit).expect("step");
+        settle(&mut peers, &relay);
+        let base = base_of(peers[2].live.replica().expect("replica").view());
+        let state = craft_collab::Replica::state(peers[2].live.replica().expect("replica")).len();
+        eprintln!(
+            "MEASURE {name}: {:?} end to end in memory, base {} bytes, replica state {state} bytes, notices {:?}",
+            t.elapsed(),
+            base.map_or(0, |b| b.size),
+            peers[1].notices
+        );
+    }
+}
+
+/// `n` pages, each drawing text in an embedded (stand-in) font and a 256x256 RGB picture.
+fn large_pdf(n: usize) -> Vec<u8> {
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut noise = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    };
+    let font = noise(150_000);
+    let first = 5;
+    let page = |i: usize| first + 3 * i;
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", page(i))).collect();
+    let mut objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{}] /Count {n} /MediaBox [0 0 612 792] >>", kids.join(" ")).into_bytes(),
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Stand /FirstChar 32 /LastChar 32 /Widths [500] /FontDescriptor 4 0 R >>".to_vec(),
+    ];
+    let mut fd = format!("<< /Type /FontDescriptor /FontName /Stand /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 {} 0 R >>", first + 3 * n).into_bytes();
+    objs.push(std::mem::take(&mut fd));
+    for i in 0..n {
+        objs.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 {} 0 R >> >> >>",
+                page(i) + 1,
+                page(i) + 2
+            )
+            .into_bytes(),
+        );
+        let body = format!("BT /F1 24 Tf 72 700 Td (Page {}) Tj ET q 200 0 0 200 72 400 cm /Im1 Do Q", i + 1);
+        objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
+        let img = noise(256 * 256 * 3);
+        let mut o = format!(
+            "<< /Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+            img.len()
+        )
+        .into_bytes();
+        o.extend_from_slice(&img);
+        o.extend_from_slice(b"\nendstream");
+        objs.push(o);
+    }
+    let mut ff = format!("<< /Length {} /Length1 {} >>\nstream\n", font.len(), font.len()).into_bytes();
+    ff.extend_from_slice(&font);
+    ff.extend_from_slice(b"\nendstream");
+    objs.push(ff);
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
 }
 
 /// I1: a step that removed things for good is not undone, and the person is told so.

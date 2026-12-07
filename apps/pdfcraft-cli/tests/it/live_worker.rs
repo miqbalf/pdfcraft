@@ -92,7 +92,7 @@ fn edited_package() -> Vec<u8> {
 /// (`pdfcraft_live::Package::value`: `inline` is base64 text, stored as bytes in the replica).
 fn content_of(bytes: &[u8], inline: bool) -> Value {
     let inline = inline.then(|| bytes.to_vec());
-    pdfcraft_live::Package { rev: 1, sha256: pagepack::sha256_hex(bytes), size: bytes.len() as u64, inline }.value()
+    pdfcraft_live::Package { rev: 1, sha256: pagepack::sha256_hex(bytes), size: bytes.len() as u64, inline, base: None }.value()
 }
 
 /// The text of page `index` (file order) as the renderer reads it.
@@ -919,6 +919,7 @@ fn with_base(state: &[u8], bytes: &[u8], rewrite: bool, last: bool) -> Vec<u8> {
         by: "bob".into(),
         rewrite,
         last,
+        chain: Vec::new(),
     };
     let mut d = PdfDoc::from_state(state).expect("state");
     d.set_client(77).expect("space");
@@ -977,6 +978,7 @@ fn with_blob_base(state: &[u8], bytes: &[u8]) -> Vec<u8> {
         by: "bob".into(),
         rewrite: false,
         last: false,
+        chain: Vec::new(),
     };
     let mut d = PdfDoc::from_state(state).expect("state");
     d.set_client(77).expect("space");
@@ -1013,4 +1015,54 @@ fn nothing_is_written_after_a_final_step() {
     assert_eq!(rig.save(&state), protected_file);
     let later = with_base(&rig.checkpoint(), &pages_pdf(1, "Open", ""), false, false);
     assert_eq!(rig.save(&later), protected_file, "the protected file stays the file");
+}
+
+/// R1: a page package made on another base than the room's (a page edit that raced a
+/// whole-document step) is superseded by that base; one made on the room's base is installed.
+#[test]
+fn a_package_made_on_an_older_base_is_superseded() {
+    let mut rig = Rig::new(base(1), Arc::default());
+    let page = first_page_id(&rig.base);
+    let moved = pages_pdf(1, "Moved", "");
+    let pkg = edited_package();
+    let stale = with_content(&with_base(&rig.checkpoint(), &moved, false, false), &page, content_of(&pkg, true));
+    let bytes = rig.save(&stale);
+    assert!(rendered_text(&bytes, 0).contains("Moved"), "the step's page stands: {}", rendered_text(&bytes, 0));
+    let mut on_base =
+        pdfcraft_live::Package { rev: 2, sha256: pagepack::sha256_hex(&pkg), size: pkg.len() as u64, inline: Some(pkg.clone()), base: None };
+    on_base.base = Some(pagepack::sha256_hex(&moved));
+    let fresh = with_content(&with_base(&rig.checkpoint(), &moved, false, false), &page, on_base.value());
+    let bytes = rig.save(&fresh);
+    assert!(rendered_text(&bytes, 0).contains("Edited"), "an edit made on the room's base is installed");
+}
+
+/// I7: a chained base (the pinned file and what a step appended) is put together by the worker.
+#[test]
+fn a_chained_base_is_put_together_and_saved() {
+    let blobs = Arc::new(FakeBlobs::default());
+    let mut rig = Rig::new(base(1), blobs.clone());
+    let pinned = Arc::new(rig.base.clone());
+    let mut s = Session::new();
+    let id = s.open(NAME, None, pinned.clone(), None).expect("opens");
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Chained".into() }).expect("edits");
+    let whole = pdfcraft_live::docstep::new_base(&pinned, s.live_cos(id).expect("open")).expect("an update");
+    assert!(whole.starts_with(&pinned));
+    let delta = whole[pinned.len()..].to_vec();
+    blobs.put(&delta);
+    let value = pdfcraft_live::BaseValue {
+        generation: 1,
+        sha256: pagepack::sha256_hex(&whole),
+        size: whole.len() as u64,
+        inline: None,
+        kind: "document".into(),
+        by: "bob".into(),
+        rewrite: false,
+        last: false,
+        chain: vec![pdfcraft_live::docstep::Seg { sha256: pagepack::sha256_hex(&delta), size: delta.len() as u64, full: false }],
+    };
+    let mut d = PdfDoc::from_state(&rig.checkpoint()).expect("state");
+    d.set_client(77).expect("space");
+    d.write(&[Write::Key { root: RootName::Doc, id: "base".into(), key: "v".into(), value: value.value() }]).expect("write");
+    let bytes = rig.save(&d.state());
+    assert!(bytes.starts_with(&whole), "the save is an update of the put-together base");
 }

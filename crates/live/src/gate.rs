@@ -118,3 +118,42 @@ pub fn purges_edit(edit: &Edit) -> bool {
         e => matches!(live_scope(e), LiveClass::Refused(LiveRefusal::Redaction | LiveRefusal::WholeFile)),
     }
 }
+
+/// What a whole-document edit removes for good among what was already deleted (review N1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PurgeScope {
+    /// Deleted comments (Sanitize, Remove hidden ▸ Comments).
+    pub annots: bool,
+    /// Deleted form fields (Sanitize, Remove hidden ▸ Form fields).
+    pub fields: bool,
+    /// Apply redactions: deleted comments on the pages it changed, deleted pages with marks.
+    pub redact: bool,
+}
+
+impl PurgeScope {
+    /// Whether the edit removes content for good at all (then it purges and is not undone).
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.annots || self.fields || self.redact
+    }
+}
+
+/// The [`PurgeScope`] of `edit`. PDF/A, Remove standard identification and the other Remove
+/// hidden categories purge nothing (their file is still written whole).
+#[must_use]
+pub fn purge_scope(edit: &Edit) -> PurgeScope {
+    use pdfcraft_engine::Hidden;
+    match edit {
+        Edit::Sanitize => PurgeScope { annots: true, fields: true, redact: false },
+        Edit::RemoveHidden { which } => {
+            PurgeScope { annots: which.contains(&Hidden::Comments), fields: which.contains(&Hidden::FormFields), redact: false }
+        }
+        Edit::ApplyRedactions { .. } => PurgeScope { annots: false, fields: false, redact: true },
+        Edit::Batch { edits, .. } => edits.iter().map(purge_scope).fold(PurgeScope::default(), |a, b| PurgeScope {
+            annots: a.annots || b.annots,
+            fields: a.fields || b.fields,
+            redact: a.redact || b.redact,
+        }),
+        _ => PurgeScope::default(),
+    }
+}

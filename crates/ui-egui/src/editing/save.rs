@@ -74,6 +74,12 @@ impl PdfCraftApp {
             after(self);
             return true;
         }
+        // The shared file changed under this window and its live session ended: this copy is
+        // not the file any more, so Save says so instead of "Saved" (review M13).
+        if target == SaveTarget::InPlace && self.live_left.contains(&id) {
+            self.notify(tl!(crate::live_view::LEFT_LIVE_SAVE_TEXT).to_owned());
+            return false;
+        }
         // A signature just placed with Fill & Sign is a removable comment unless it is flattened:
         // ask once whether to lock it into the page (#2149). Only while a Fill & Sign mark is still
         // there (undo may have taken it away), and never on a digitally signed document: locking

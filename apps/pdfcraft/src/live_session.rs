@@ -203,6 +203,7 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
         // A step ended live editing here (protection changed, a change that does not load).
         if let Some(why) = self.live.step_ended().map(str::to_owned) {
             self.live.end(&mut app.session, "step");
+            app.left_live(self.live.doc());
             app.notify(pdfcraft_ui_egui::i18n::t(&why).to_owned());
             return LiveTick { keep: false, changed: true };
         }

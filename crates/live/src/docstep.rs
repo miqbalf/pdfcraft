@@ -117,6 +117,15 @@ pub struct StepLine {
     pub what: Option<&'static str>,
 }
 
+/// The most page packages a step writes for older builds (review I7): past it the base alone
+/// carries the step's pages.
+pub const PACKAGES_BUDGET: usize = 4 << 20;
+/// How long a drained step waits for another editor's page hold before it gives up (review N2).
+pub const HOLD_WAIT_MS: f64 = 3000.0;
+/// A page edit of this window was superseded by another editor's whole-document change.
+pub const EDIT_SUPERSEDED: &str =
+    "Your page change was made at the same moment as another editor's change to the whole document, so it was not kept. Please make it again.";
+
 /// The largest base file a step takes: what the room's blob store takes for one package.
 pub const MAX_BASE_BYTES: usize = MAX_PACKAGE_BYTES;
 
@@ -138,6 +147,49 @@ pub struct BaseValue {
     pub rewrite: bool,
     /// A final step: the worker writes it as it is and live editing ends.
     pub last: bool,
+    /// How the file is put together (review I7): empty, the file itself travels (`inline` or a
+    /// blob named `sha256`); else, from the pinned file, each segment in order replaces it
+    /// (`full`) or is appended to it (an incremental update), and `inline` is the last
+    /// segment's bytes. A step then uploads only what it appended.
+    pub chain: Vec<Seg>,
+}
+
+/// One part of a base file's chain ([`BaseValue::chain`]): a blob named by its sha256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seg {
+    pub sha256: String,
+    pub size: u64,
+    /// The whole file (else bytes appended to what comes before).
+    pub full: bool,
+}
+
+/// The longest chain a base carries; past it a step sends the whole file again.
+pub const MAX_CHAIN: usize = 64;
+
+/// Put base `b` together from the pinned file and its segments, each from `get` (by sha256)
+/// unless it travels inline. `Err(sha)`: that segment is not here (fetch it). The result is not
+/// checked here: the caller compares its sha256 with `b.sha256`.
+pub fn assemble(b: &BaseValue, pinned: &[u8], get: impl Fn(&str) -> Option<Arc<Vec<u8>>>) -> Result<Vec<u8>, String> {
+    if b.chain.is_empty() {
+        return match &b.inline {
+            Some(i) => Ok(i.clone()),
+            None => get(&b.sha256).map(|x| x.to_vec()).ok_or_else(|| b.sha256.clone()),
+        };
+    }
+    let mut out = pinned.to_vec();
+    let last = b.chain.len() - 1;
+    for (i, seg) in b.chain.iter().enumerate() {
+        let bytes = match (&b.inline, i == last) {
+            (Some(inline), true) => Arc::new(inline.clone()),
+            _ => get(&seg.sha256).ok_or_else(|| seg.sha256.clone())?,
+        };
+        if seg.full {
+            out = bytes.to_vec();
+        } else {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    Ok(out)
 }
 
 impl BaseValue {
@@ -155,6 +207,10 @@ impl BaseValue {
         m.insert("by".into(), json!(self.by));
         m.insert("rewrite".into(), json!(self.rewrite));
         m.insert("final".into(), json!(self.last));
+        if !self.chain.is_empty() {
+            let chain: Vec<Value> = self.chain.iter().map(|c| json!({"sha256": c.sha256, "size": c.size, "full": c.full})).collect();
+            m.insert("chain".into(), Value::Array(chain));
+        }
         Value::Object(m)
     }
 
@@ -165,9 +221,21 @@ impl BaseValue {
         let m = v.as_object()?;
         let sha256 = m.get("sha256")?.as_str().filter(|s| is_sha256(s))?.to_owned();
         let size = m.get("size")?.as_u64().filter(|n| *n <= MAX_BASE_BYTES as u64)?;
+        let mut chain = Vec::new();
+        if let Some(c) = m.get("chain") {
+            for seg in c.as_array()?.iter().take(MAX_CHAIN + 1) {
+                let o = seg.as_object()?;
+                chain.push(Seg {
+                    sha256: o.get("sha256")?.as_str().filter(|s| is_sha256(s))?.to_owned(),
+                    size: o.get("size")?.as_u64().filter(|n| *n <= MAX_BASE_BYTES as u64)?,
+                    full: o.get("full").and_then(Value::as_bool).unwrap_or(false),
+                });
+            }
+        }
+        let inline_size = chain.last().map_or(size, |c| c.size);
         let inline = match m.get("inline") {
             None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().and_then(b64_decode).filter(|b| b.len() as u64 == size)?),
+            Some(v) => Some(v.as_str().and_then(b64_decode).filter(|b| b.len() as u64 == inline_size)?),
         };
         let text = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").chars().take(64).collect::<String>();
         Some(BaseValue {
@@ -179,6 +247,7 @@ impl BaseValue {
             by: text("by"),
             rewrite: m.get("rewrite").and_then(Value::as_bool).unwrap_or(false),
             last: m.get("final").and_then(Value::as_bool).unwrap_or(false),
+            chain,
         })
     }
 }
@@ -267,6 +336,8 @@ pub(crate) struct DocSteps {
     /// Live editing ended here (a final step, a base that does not load), with why.
     ended: Option<String>,
     paused_since: Option<f64>,
+    /// Since when a drained step has waited for another editor's page hold.
+    held_since: Option<f64>,
 }
 
 impl DocSteps {
@@ -293,7 +364,14 @@ impl<H: Hub> PdfLive<H> {
     /// Whether this window is loading the base of another editor's step (edits wait).
     #[must_use]
     pub fn base_loading(&self) -> bool {
-        self.steps.loading.is_some()
+        if self.steps.loading.is_some() {
+            return true;
+        }
+        // The room names a base this engine does not show yet (it swaps in this pump): nothing
+        // runs on the old pages meanwhile (review R1).
+        self.map.uid != craft_live::SERVICE_UID
+            && self.steps.ended.is_none()
+            && self.replica().is_some_and(|r| base_sha(r.view()) != self.map.base_shown)
     }
 
     /// Live editing ended in this window because of a step (a final step, a base that does not
@@ -467,10 +545,24 @@ impl<H: Hub> PdfLive<H> {
         }
         // Drained: run once this window shows every page as the room has it.
         if self.steps.pending.as_ref().is_some_and(|p| p.drained && p.prepared.is_none() && p.work.is_some()) {
-            if !self.content_settled() || self.has_other_page_holds() {
+            if !self.content_settled() {
                 // Wait within the lease: the lease running out fails the step (Failed answer).
                 return;
             }
+            if let Some(why) = self.other_page_hold() {
+                // Paused editors let idle holds go; one still held after a short wait is someone
+                // editing: give up now, naming them, rather than pause the room for the lease.
+                let now = self.now();
+                let since = *self.steps.held_since.get_or_insert(now);
+                if now - since < HOLD_WAIT_MS {
+                    return;
+                }
+                self.steps.held_since = None;
+                self.core.step_release(None);
+                self.fail(session, &why);
+                return;
+            }
+            self.steps.held_since = None;
             if let Err(why) = self.prepare(session) {
                 self.core.step_release(None);
                 self.fail(session, &why);
@@ -557,7 +649,7 @@ impl<H: Hub> PdfLive<H> {
         // (the pinned file, or a step's base already in the store).
         let mut uploads: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
         if prepared.history.is_none() {
-            if prepared.base.inline.is_none() {
+            if prepared.base.inline.is_none() && prepared.base.chain.is_empty() {
                 uploads.push((prepared.base.sha256.clone(), prepared.bytes.clone()));
             }
             uploads.extend(prepared.packages.iter().cloned());
@@ -596,8 +688,10 @@ impl<H: Hub> PdfLive<H> {
         self.content.packages_installed(snap)
     }
 
-    fn has_other_page_holds(&self) -> bool {
-        self.replica().is_some_and(|r| r.view().pages.keys().any(|id| self.page_busy(id).is_some()))
+    /// Another editor's page hold, as "Bob is editing page 3".
+    fn other_page_hold(&self) -> Option<String> {
+        let snap = self.replica()?.view();
+        snap.pages.keys().find_map(|id| self.page_busy(id))
     }
 
     fn base_value(&self, bytes: &[u8], kind: &str, rewrite: bool, last: bool) -> BaseValue {
@@ -611,7 +705,44 @@ impl<H: Hub> PdfLive<H> {
             by: self.map.uid.clone(),
             rewrite: rewrite || prev.is_some_and(|b| b.rewrite),
             last,
+            chain: Vec::new(),
         }
+    }
+
+    /// Make `base` (the whole file `bytes`, an incremental update of the file this engine shows)
+    /// travel as a chain: only the appended bytes go up (review I7). The uploads it needs:
+    /// the appended bytes, and the previous base when it travelled only inline. Unchanged (the
+    /// whole file travels) without a blob store, past [`MAX_CHAIN`], or when `bytes` is not an
+    /// update of the current file.
+    fn chain_base(&self, base: &mut BaseValue, bytes: &Arc<Vec<u8>>) -> Vec<(String, Arc<Vec<u8>>)> {
+        let Some(current) = self.steps.current.as_ref() else { return Vec::new() };
+        if !self.content.has_blobs() || !bytes.starts_with(current) || bytes.len() == current.len() {
+            return Vec::new();
+        }
+        let prev = self.replica().and_then(|r| base_of(r.view()));
+        let mut uploads = Vec::new();
+        let mut chain = match &prev {
+            None => Vec::new(),
+            Some(p) if !p.chain.is_empty() => p.chain.clone(),
+            Some(p) => {
+                // The previous base travelled whole: it opens the chain, and goes up if it was
+                // only inline (a later joiner fetches every segment).
+                if let Some(i) = &p.inline {
+                    uploads.push((p.sha256.clone(), Arc::new(i.clone())));
+                }
+                vec![Seg { sha256: p.sha256.clone(), size: p.size, full: true }]
+            }
+        };
+        if chain.len() >= MAX_CHAIN {
+            return Vec::new();
+        }
+        let delta = Arc::new(bytes[current.len()..].to_vec());
+        let sha = pagepack::sha256_hex(&delta);
+        chain.push(Seg { sha256: sha.clone(), size: delta.len() as u64, full: false });
+        base.inline = (delta.len() <= MAX_INLINE_BYTES).then(|| delta.to_vec());
+        base.chain = chain;
+        uploads.push((sha, delta));
+        uploads
     }
 
     fn prepare_edit(&mut self, session: &mut Session, edit: Edit, kind: &'static str) -> Result<Prepared, String> {
@@ -662,31 +793,50 @@ impl<H: Hub> PdfLive<H> {
         stamp(&mut stamped, &p.mints);
         let current = self.steps.current.clone().ok_or_else(|| STEP_FAILED.to_owned())?;
         let bytes = Arc::new(new_base(&current, &stamped)?);
-        let purge = purges(kind) || crate::gate::purges_edit(edit);
-        let base = self.base_value(&bytes, kind, purge, false);
-        let writes = p.writes;
+        // The saved file is written whole after anything that removes data from it; only a
+        // command that removes content for good (redaction, sanitize, remove comments or fields)
+        // purges, and only what it removed (review N1).
+        let rewrite = purges(kind) || crate::gate::purges_edit(edit);
+        let scope = crate::gate::purge_scope(edit);
+        let purge = scope.any();
+        let mut base = self.base_value(&bytes, kind, rewrite, false);
+        let chain_uploads = self.chain_base(&mut base, &bytes);
+        let mut writes = p.writes;
         let mut undo = p.undo;
-        // Every page whose content the step changed, and every page it added, carries its new
-        // content as a package too: a window that does not follow bases (an older build, which
-        // the relay admits) still shows the step's pages, and its own page edits start from them.
+        // Each page whose drawing the step changed, and each page it added, also carries its new
+        // content as a package (made on the new base): a window that does not follow bases (an
+        // older build joining later) still shows the step's pages. Within a budget: past it the
+        // base alone carries them (review I7).
         let mut packages = Vec::new();
         let changed = changed_pages(&before, &stamped, &snap);
-        let mut writes = writes;
-        for (id, bytes) in changed {
-            let rev = snap.pages.get(&id).map_or(0, |e| match crate::content::PageContent::of(e) {
-                crate::content::PageContent::Package(p) => p.rev,
-                _ => 0,
-            }) + 1;
-            let sha = pagepack::sha256_hex(&bytes);
-            let inline = (bytes.len() <= MAX_INLINE_BYTES).then(|| bytes.clone());
-            let value = crate::content::Package { rev, sha256: sha.clone(), size: bytes.len() as u64, inline: inline.clone() }.value();
-            if inline.is_none() {
-                packages.push((sha, Arc::new(bytes)));
+        let changed_ids: Vec<String> = changed.iter().map(|(id, _)| id.clone()).collect();
+        let total: usize = changed.iter().map(|(_, b)| b.len()).sum();
+        if total <= PACKAGES_BUDGET {
+            for (id, bytes) in changed {
+                let rev = snap.pages.get(&id).map_or(0, |e| match crate::content::PageContent::of(e) {
+                    crate::content::PageContent::Package(p) => p.rev,
+                    _ => 0,
+                }) + 1;
+                let sha = pagepack::sha256_hex(&bytes);
+                let inline = (bytes.len() <= MAX_INLINE_BYTES).then(|| bytes.clone());
+                let value = crate::content::Package {
+                    rev,
+                    sha256: sha.clone(),
+                    size: bytes.len() as u64,
+                    inline: inline.clone(),
+                    base: Some(base.sha256.clone()),
+                }
+                .value();
+                if inline.is_none() {
+                    packages.push((sha, Arc::new(bytes)));
+                }
+                set_content(&mut writes, &mut undo, &snap, &id, value);
             }
-            set_content(&mut writes, &mut undo, &snap, &id, value);
+        } else {
+            log::info!("pdfcraft-live: a step changed {} pages ({total} bytes); the base alone carries them", changed_ids.len());
         }
         if purge {
-            purge_writes(&mut writes, &snap);
+            purge_writes(&mut writes, &snap, scope, &changed_ids);
         }
         writes.push(Write::Key { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), value: base.value() });
         undo.push(KeyWrite { root: RootName::Doc, id: BASE.into(), key: VALUE.into(), before: base_before, after: base.value() });
@@ -694,6 +844,7 @@ impl<H: Hub> PdfLive<H> {
             // Removed for good: Undo says so and does nothing (`is_purge_group`).
             undo.push(KeyWrite { root: RootName::Doc, id: PURGED.into(), key: VALUE.into(), before: Value::Null, after: Value::Bool(true) });
         }
+        packages.extend(chain_uploads);
         Ok(Prepared { writes, undo: Group { writes: undo, label: Some(edit.label()) }, base, bytes, before: Some(before), history: None, packages })
     }
 
@@ -710,7 +861,12 @@ impl<H: Hub> PdfLive<H> {
         });
         let (base, bytes) = match target.as_ref().and_then(BaseValue::of) {
             Some(b) => {
-                let bytes = b.inline.clone().map(Arc::new).or_else(|| self.content.blob(&b.sha256)).ok_or_else(|| STEP_FAILED.to_owned())?;
+                let pinned = self.steps.pinned.clone().unwrap_or_default();
+                let bytes = self
+                    .content
+                    .blob(&b.sha256)
+                    .or_else(|| assemble(&b, &pinned, |sha| self.content.blob(sha)).ok().map(Arc::new))
+                    .ok_or_else(|| STEP_FAILED.to_owned())?;
                 (b, bytes)
             }
             None => {
@@ -724,6 +880,7 @@ impl<H: Hub> PdfLive<H> {
                     by: self.map.uid.clone(),
                     rewrite: false,
                     last: false,
+                    chain: Vec::new(),
                 };
                 (b, bytes)
             }
@@ -808,24 +965,31 @@ impl<H: Hub> PdfLive<H> {
             self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
             return;
         }
+        let pinned = self.steps.pinned.clone().unwrap_or_default();
         let bytes = match &want {
-            None => self.steps.pinned.clone(),
-            Some(b) => b.inline.clone().map(Arc::new).or_else(|| self.content.blob(&b.sha256)),
+            None => Ok(pinned.clone()),
+            Some(b) => match self.content.blob(&b.sha256) {
+                Some(x) => Ok(x),
+                None => assemble(b, &pinned, |sha| self.content.blob(sha)).map(Arc::new),
+            },
         };
-        let Some(bytes) = bytes else {
-            let Some(b) = want else { return };
-            if !self.content.has_blobs() {
-                self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(missing) => {
+                let Some(b) = want else { return };
+                if !self.content.has_blobs() {
+                    self.steps.ended = Some(BASE_FAILED_TEXT.to_owned());
+                    return;
+                }
+                // A failed fetch is tried again (with the packages' backoff); edits wait meanwhile.
+                if self.content.blob_failed(&missing) {
+                    self.content.retry_blob(&missing);
+                }
+                let now = self.now();
+                self.content.want_blob(&missing, now);
+                self.steps.loading = Some((b.sha256.clone(), b.by.clone()));
                 return;
             }
-            // A failed fetch is tried again (with the packages' backoff); edits wait meanwhile.
-            if self.content.blob_failed(&b.sha256) {
-                self.content.retry_blob(&b.sha256);
-            }
-            let now = self.now();
-            self.content.want_blob(&b.sha256, now);
-            self.steps.loading = Some((b.sha256.clone(), b.by.clone()));
-            return;
         };
         if let Some(b) = &want
             && (pagepack::sha256_hex(&bytes) != b.sha256 || bytes.len() as u64 != b.size || !base_allowed(&bytes))
@@ -850,6 +1014,19 @@ impl<H: Hub> PdfLive<H> {
         }
         self.content.keep_blob(&sha, bytes.clone());
         self.content.base_swapped();
+        // A page edit of mine the room holds but which was made on another base is superseded.
+        if let Some(snap) = self.replica().map(PdfDoc::view_handle) {
+            let named = base_sha(&snap);
+            let lost = self.content.mine.iter().any(|(id, mine)| {
+                snap.pages.get(id).is_some_and(
+                    |e| matches!(crate::content::PageContent::of(e), crate::content::PageContent::Package(p) if p.sha256 == *mine && p.base != named),
+                )
+            });
+            if lost {
+                self.content.mine.clear();
+                self.map.notices.push(Notice { text: EDIT_SUPERSEDED.to_owned(), restore: None });
+            }
+        }
         self.map.undo.content_stale(|g| crate::content::is_content_group(g) && !is_doc_group(g));
         self.steps.current = Some(bytes);
         let named = self.replica().and_then(|r| base_sha(r.view()));
@@ -996,10 +1173,12 @@ fn chunks(writes: &[Write]) -> Vec<Vec<Write>> {
     out
 }
 
-/// What a purging step tombstoned is purged, and so is everything already tombstoned (a comment
-/// deleted before a redaction must not come back after it): text cleared, never landed, never
-/// restored, never undone.
-fn purge_writes(writes: &mut Vec<Write>, snap: &Snapshot) {
+/// What a purging step removed is purged: what it tombstoned itself, and what it removes for good
+/// among earlier tombstones (review N1): deleted comments for Sanitize and Remove comments,
+/// deleted fields for Sanitize and Remove fields, and for a redaction the deleted comments on the
+/// pages it changed and deleted pages that carry redaction marks. Text is cleared; it is never
+/// landed, restored or undone.
+fn purge_writes(writes: &mut Vec<Write>, snap: &Snapshot, scope: crate::gate::PurgeScope, changed_pages: &[String]) {
     let mut gone: std::collections::BTreeSet<(RootName, String)> = std::collections::BTreeSet::new();
     for w in writes.iter() {
         if let Write::Key { root, id, key, value } = w
@@ -1009,12 +1188,23 @@ fn purge_writes(writes: &mut Vec<Write>, snap: &Snapshot) {
             gone.insert((*root, id.clone()));
         }
     }
-    for root in [RootName::Pages, RootName::Annots, RootName::Forms, RootName::Outline] {
-        for (id, e) in snap.root(root) {
-            if crate::schema::deleted(e) && !crate::schema::purged(e) {
-                gone.insert((root, id.clone()));
-            }
-        }
+    let earlier = |root: RootName| {
+        snap.root(root).iter().filter(|(_, e)| crate::schema::deleted(e) && !crate::schema::purged(e)).map(|(id, e)| (id.clone(), e))
+    };
+    if scope.annots {
+        gone.extend(earlier(RootName::Annots).map(|(id, _)| (RootName::Annots, id)));
+    }
+    if scope.fields {
+        gone.extend(earlier(RootName::Forms).map(|(id, _)| (RootName::Forms, id)));
+    }
+    if scope.redact {
+        let page_of = |e: &crate::schema::Entry| e.get(crate::schema::PAGE).and_then(Value::as_str).map(str::to_owned);
+        gone.extend(
+            earlier(RootName::Annots).filter(|(_, e)| page_of(e).is_some_and(|p| changed_pages.contains(&p))).map(|(id, _)| (RootName::Annots, id)),
+        );
+        let marked: std::collections::BTreeSet<String> =
+            snap.annots.values().filter(|e| e.get("sub").and_then(Value::as_str) == Some("Redact")).filter_map(page_of).collect();
+        gone.extend(earlier(RootName::Pages).filter(|(id, _)| marked.contains(id)).map(|(id, _)| (RootName::Pages, id)));
     }
     for (root, id) in gone {
         writes.push(Write::Key { root, id: id.clone(), key: PURGED.into(), value: Value::Bool(true) });
@@ -1058,8 +1248,17 @@ mod tests {
             by: "alice".into(),
             rewrite: true,
             last: false,
+            chain: Vec::new(),
         };
-        assert_eq!(BaseValue::of(&b.value()), Some(b));
+        assert_eq!(BaseValue::of(&b.value()), Some(b.clone()));
+        let chained =
+            BaseValue { chain: vec![Seg { sha256: "c".repeat(64), size: 9, full: true }, Seg { sha256: "d".repeat(64), size: 3, full: false }], ..b };
+        assert_eq!(BaseValue::of(&chained.value()), Some(chained.clone()));
+        let pinned = b"PINNED".to_vec();
+        let whole = assemble(&chained, &pinned, |sha| (sha == "c".repeat(64)).then(|| Arc::new(b"012345678".to_vec())));
+        assert_eq!(whole.as_deref(), Ok(&b"012345678\x01\x02\x03"[..]), "the full segment, then the inline update");
+        let missing = BaseValue { inline: None, ..chained };
+        assert_eq!(assemble(&missing, &pinned, |_| None), Err("c".repeat(64)));
         assert_eq!(BaseValue::of(&json!({"sha256": "x", "size": 1})), None);
         assert_eq!(BaseValue::of(&json!({"sha256": "a".repeat(64), "size": 9, "inline": "AQID"})), None, "inline must be the size it says");
         assert_eq!(BaseValue::of(&json!("junk")), None);

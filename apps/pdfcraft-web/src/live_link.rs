@@ -112,6 +112,7 @@ impl<H: Hub> LiveLink for Linked<H> {
         // window keeps the document for one person and says why.
         if let Some(why) = self.live.step_ended().map(str::to_owned) {
             self.live.end(&mut app.session, "step");
+            app.left_live(self.live.doc());
             app.notify(pdfcraft_ui_egui::i18n::t(&why).to_owned());
             return LiveTick { keep: false, changed: true };
         }

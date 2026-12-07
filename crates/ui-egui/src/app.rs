@@ -251,6 +251,7 @@ impl PdfCraftApp {
             presign: None,
             live_link: None,
             live_notices: Vec::new(),
+            live_left: Vec::new(),
             saved_author: None,
             digital_ids: Vec::new(),
             sig_expanded: Vec::new(),

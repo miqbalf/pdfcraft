@@ -57,6 +57,8 @@ pub const REV: &str = "rev";
 pub const SHA256: &str = "sha256";
 pub const SIZE: &str = "size";
 pub const INLINE: &str = "inline";
+/// The base file a package was made on (lane P1).
+pub const BASE_KEY: &str = "base";
 
 /// Fetches of a blob before it is given up (then [`PdfLive::retry_loading`]).
 const FETCH_TRIES: u32 = 5;
@@ -132,6 +134,10 @@ pub struct Package {
     pub size: u64,
     /// The package itself when it travels inline.
     pub inline: Option<Vec<u8>>,
+    /// The base file the page was edited on (sha256; `None`: the pinned file). A package made on
+    /// another base than the room's is superseded: a whole-document step baked the page into its
+    /// base after it, or it was made on pages the step had already changed (lane P1, R1).
+    pub base: Option<String>,
 }
 
 impl Package {
@@ -145,6 +151,9 @@ impl Package {
         if let Some(b) = &self.inline {
             m.insert(INLINE.into(), Value::from(b64_encode(b)));
         }
+        if let Some(b) = &self.base {
+            m.insert(BASE_KEY.into(), Value::from(b.clone()));
+        }
         Value::Object(m)
     }
 
@@ -156,7 +165,8 @@ impl Package {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().and_then(b64_decode).filter(|b| b.len() as u64 == size)?),
         };
-        Some(Package { rev, sha256, size, inline })
+        let base = m.get(BASE_KEY).and_then(Value::as_str).filter(|s| is_sha256(s)).map(str::to_owned);
+        Some(Package { rev, sha256, size, inline, base })
     }
 }
 
@@ -188,6 +198,16 @@ impl PageContent {
                 None => Package::of(m).map_or(PageContent::Unknown, PageContent::Package),
             },
             Some(_) => PageContent::Unknown,
+        }
+    }
+
+    /// The content as the room shows it: a package made on another base than the room's is
+    /// superseded by that base (lane P1, R1), so it reads as [`PageContent::Base`].
+    #[must_use]
+    pub fn in_room(entry: &Entry, snap: &Snapshot) -> PageContent {
+        match PageContent::of(entry) {
+            PageContent::Package(p) if p.base != crate::docstep::base_sha(snap) => PageContent::Base,
+            c => c,
         }
     }
 
@@ -223,7 +243,7 @@ pub fn install_packages(doc: &mut Document, snap: &Snapshot, fetch: &mut dyn FnM
         if deleted(e) {
             continue;
         }
-        let PageContent::Package(p) = PageContent::of(e) else { continue };
+        let PageContent::Package(p) = PageContent::in_room(e, snap) else { continue };
         let bytes = match p.inline {
             Some(b) => Some(b),
             None => fetch(&p.sha256),
@@ -338,6 +358,8 @@ pub(crate) struct ContentState {
     told: BTreeSet<String>,
     reconnecting: bool,
     other_events: Vec<LockEvent>,
+    /// My latest content packages (page id, sha256), to tell when a step superseded one.
+    pub(crate) mine: VecDeque<(String, String)>,
     /// Whole-document step uploads (lane P1): sha -> the bytes, whether one is on the way, and
     /// its answer once in.
     base_puts: BTreeMap<String, BasePut>,
@@ -421,7 +443,7 @@ impl ContentState {
         self.loading.is_empty()
             && snap.pages.iter().all(|(id, e)| {
                 deleted(e)
-                    || match PageContent::of(e) {
+                    || match PageContent::in_room(e, snap) {
                         PageContent::Package(p) => self.installed.get(id) == Some(&p.sha256),
                         _ => true,
                     }
@@ -685,6 +707,13 @@ impl<H: Hub> PdfLive<H> {
             self.content.job.as_ref().is_some_and(|j| j.ids.iter().any(|id| self.content.locks.get(id).is_some_and(|l| l.asked || l.held)));
         if (self.core.paused().is_some() && !in_flight) || self.base_loading() {
             self.lock_events(now);
+            // A text box held open on a page does not stall another editor's step: the hold is
+            // let go (the box stays open; what is typed there runs as a page edit afterwards) and
+            // the release goes out now (review N2).
+            if self.core.paused().is_some() && self.content.mode.is_some() {
+                self.content.mode = None;
+            }
+            self.release_unwanted();
             self.blob_answers(session, now);
             self.send_requests(now);
             return;
@@ -985,7 +1014,12 @@ impl<H: Hub> PdfLive<H> {
                 Wire::Inline { .. } => Some(new.clone()),
                 Wire::Blob { .. } => None,
             };
-            let value = Package { rev, sha256: sha.clone(), size: new.len() as u64, inline: inline.clone() }.value();
+            let value =
+                Package { rev, sha256: sha.clone(), size: new.len() as u64, inline: inline.clone(), base: self.map.base_shown.clone() }.value();
+            self.content.mine.push_back((id.clone(), sha.clone()));
+            while self.content.mine.len() > PUBLISHED_MAX {
+                self.content.mine.pop_front();
+            }
             let new = Arc::new(new);
             if inline.is_none() {
                 if self.content.blobs.is_none() {
@@ -1115,7 +1149,7 @@ impl<H: Hub> PdfLive<H> {
         let Some(snap) = self.replica().map(PdfDoc::view) else { return Vec::new() };
         snap.pages
             .iter()
-            .filter(|(_, e)| matches!(PageContent::of(e), PageContent::Package(p) if p.sha256 == sha))
+            .filter(|(_, e)| matches!(PageContent::in_room(e, snap), PageContent::Package(p) if p.sha256 == sha))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1201,7 +1235,7 @@ impl<H: Hub> PdfLive<H> {
                 continue;
             }
             self.content.told.remove(id);
-            match PageContent::of(e) {
+            match PageContent::in_room(e, &snap) {
                 PageContent::Package(p) => {
                     if self.content.installed.get(id) == Some(&p.sha256) {
                         continue;
@@ -1277,7 +1311,7 @@ mod tests {
 
     #[test]
     fn a_package_value_reads_back_and_junk_reads_as_unknown() {
-        let p = Package { rev: 3, sha256: "a".repeat(64), size: 3, inline: Some(vec![1, 2, 3]) };
+        let p = Package { rev: 3, sha256: "a".repeat(64), size: 3, inline: Some(vec![1, 2, 3]), base: Some("b".repeat(64)) };
         let mut e = Entry::new();
         e.insert(CONTENT.into(), p.value());
         assert_eq!(PageContent::of(&e), PageContent::Package(p));

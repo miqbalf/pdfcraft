@@ -203,8 +203,9 @@ struct Package {
 /// The package page `entry` carries itself (a duplicate of a page names its source instead, and
 /// PO defines that as the source's base content). `None` when there is none, or its inline bytes
 /// are not what it names: the page then keeps its content, as `install_packages` would.
-fn package_of(entry: &pdfcraft_live::Entry) -> Option<Package> {
-    let PageContent::Package(p) = PageContent::of(entry) else { return None };
+fn package_of(entry: &pdfcraft_live::Entry, snap: &Snapshot) -> Option<Package> {
+    // A package made on another base than the room's is superseded by that base (lane P1).
+    let PageContent::Package(p) = PageContent::in_room(entry, snap) else { return None };
     let size = usize::try_from(p.size).ok()?;
     if p.inline.as_ref().is_some_and(|b| pagepack::sha256_hex(b) != p.sha256) {
         return None;
@@ -289,14 +290,26 @@ fn packages_of(snap: &Snapshot) -> (BTreeMap<String, String>, Vec<Package>) {
     let mut installs = BTreeMap::new();
     let mut needed: Vec<Package> = Vec::new();
     // The base file of a whole-document step travels like a package.
-    if let Some(b) = pdfcraft_live::base_of(snap)
-        && b.inline.as_ref().is_none_or(|i| pagepack::sha256_hex(i) == b.sha256)
-        && let Ok(size) = usize::try_from(b.size)
-    {
-        needed.push(Package { sha256: b.sha256.clone(), size, inline: b.inline.map(Arc::new) });
+    if let Some(b) = pdfcraft_live::base_of(snap) {
+        if b.chain.is_empty() {
+            if b.inline.as_ref().is_none_or(|i| pagepack::sha256_hex(i) == b.sha256)
+                && let Ok(size) = usize::try_from(b.size)
+            {
+                needed.push(Package { sha256: b.sha256.clone(), size, inline: b.inline.map(Arc::new) });
+            }
+        } else {
+            // A chained base: every segment, the last one inline when it travels so.
+            let last = b.chain.len() - 1;
+            for (i, seg) in b.chain.iter().enumerate() {
+                let inline = if i == last { b.inline.clone().filter(|x| pagepack::sha256_hex(x) == seg.sha256).map(Arc::new) } else { None };
+                if let Ok(size) = usize::try_from(seg.size) {
+                    needed.push(Package { sha256: seg.sha256.clone(), size, inline });
+                }
+            }
+        }
     }
     for (id, e) in &snap.pages {
-        let Some(p) = package_of(e) else { continue };
+        let Some(p) = package_of(e, snap) else { continue };
         installs.insert(id.clone(), p.sha256.clone());
         if !needed.iter().any(|n| n.sha256 == p.sha256) {
             needed.push(p);
@@ -557,6 +570,8 @@ impl<H: Hub> PdfWorkerDoc<H> {
             // Only the packages the room or the file still use are kept.
             let mut keep: BTreeSet<String> = installs.into_values().collect();
             keep.extend(lock(&self.last).plan.installs.values().cloned());
+            // The room's base and its segments too (lane P1).
+            keep.extend(needed.iter().map(|p| p.sha256.clone()));
             blobs.keep_only(&keep);
         } else if missing != self.view.missing {
             log::warn!(
@@ -606,7 +621,16 @@ impl<H: Hub> PdfWorkerDoc<H> {
     /// (fetched, checked, and never a signed or password-protected one: the e-sign rule).
     fn base_bytes(&self, plan: &Plan, blobs: &Blobs) -> Result<Arc<Vec<u8>>, String> {
         let Some(b) = &plan.base else { return Ok(self.base.clone()) };
-        let bytes = blobs.held.get(&b.sha256).cloned().ok_or_else(|| "the room's base file is not here yet".to_owned())?;
+        let bytes = match blobs.held.get(&b.sha256).cloned() {
+            Some(x) => x,
+            None => Arc::new(
+                pdfcraft_live::docstep::assemble(b, &self.base, |sha| blobs.held.get(sha).cloned())
+                    .map_err(|_| "the room's base file is not here yet".to_owned())?,
+            ),
+        };
+        if pagepack::sha256_hex(&bytes) != b.sha256 || bytes.len() as u64 != b.size {
+            return Err("the room's base file is not the one it names; it is not saved".into());
+        }
         if !b.last && !pdfcraft_live::docstep::base_allowed(&bytes) {
             return Err("the room's base file is signed or needs a password; it is not saved".into());
         }
@@ -764,7 +788,7 @@ impl<H: Hub> LiveDocument<H> for PdfWorkerDoc<H> {
         // The room's base is not here yet (the blob store did not answer): nothing new is
         // written, the file keeps its last good save, and the fetch is tried again with backoff.
         if let Some(b) = &plan.base
-            && missing.contains(&b.sha256)
+            && (missing.contains(&b.sha256) || b.chain.iter().any(|c| missing.contains(&c.sha256)))
         {
             log::warn!("live-worker: doc:{}: the room's base file is not here yet; the file keeps its last save", self.room);
             self.complete.store(false, Ordering::SeqCst);

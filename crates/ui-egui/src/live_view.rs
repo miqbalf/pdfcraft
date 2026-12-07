@@ -76,6 +76,9 @@ impl LiveStepLine {
     }
 }
 
+/// Save of a window whose live session ended because the shared file changed under it.
+pub const LEFT_LIVE_SAVE_TEXT: &str = "This copy is out of date: the shared file was changed while you were editing live. Save doesn't write over it. Open the file again to go on, or use Save As to keep this copy.";
+
 /// What a link that takes no steps says for a whole-document change.
 pub const STEP_UNAVAILABLE_TEXT: &str = "This change can't be made while others edit in this window.";
 
@@ -551,6 +554,14 @@ impl PdfCraftApp {
         true
     }
 
+    /// The live session of document `id` ended because the shared file changed under it: from
+    /// now on Save refuses with [`LEFT_LIVE_SAVE_TEXT`] (Save As stays).
+    pub fn left_live(&mut self, id: DocId) {
+        if !self.live_left.contains(&id) {
+            self.live_left.push(id);
+        }
+    }
+
     /// Restore what live notice `i` is about, and take the notice away.
     pub fn live_restore(&mut self, i: usize) {
         if i >= self.live_notices.len() {
@@ -910,6 +921,18 @@ mod tests {
         for id in ["optimize.reduce", "optimize.advanced", "actions.distribution", "actions.optimize_scans"] {
             assert_eq!(command_class(id), None, "{id} writes a copy: not a live change");
         }
+    }
+
+    /// After a step ended live editing, Save does not write the stale copy or say "Saved".
+    #[test]
+    fn save_after_live_ended_by_a_step_says_the_copy_is_stale() {
+        let (mut app, doc, _) = app_with(FakeLink::new);
+        app.live_link = None;
+        app.left_live(doc);
+        let generation = app.session.get(doc).unwrap().edit_generation();
+        assert!(!app.save_active(crate::SaveTarget::InPlace));
+        assert!(app.toast.as_ref().is_some_and(|(t, _)| t == LEFT_LIVE_SAVE_TEXT), "{:?}", app.toast);
+        assert_eq!(app.session.get(doc).unwrap().edit_generation(), generation);
     }
 
     /// A whole-document edit goes to the link as a step, never to the engine directly; the step

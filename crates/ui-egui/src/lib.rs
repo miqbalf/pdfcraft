@@ -700,6 +700,10 @@ pub struct PdfCraftApp {
     pub live_link: Option<Box<dyn live_view::LiveLink>>,
     /// The live session's notices, kept until used or dismissed.
     pub(crate) live_notices: Vec<live_view::LiveNotice>,
+    /// Documents whose live session ended because the shared file changed under them (a
+    /// whole-document step, lane P1): Save does not write such a stale copy as if it were the
+    /// file (review M13); Save As still keeps a copy.
+    pub(crate) live_left: Vec<DocId>,
     /// The comment author from settings while a session names its own ([`Self::set_session_author`]):
     /// settings keep this one.
     pub(crate) saved_author: Option<String>,
