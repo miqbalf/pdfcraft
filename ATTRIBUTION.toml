@@ -3058,6 +3058,17 @@ usage = "UI icon, embedded via crates/ui-egui/src/icon_data.rs"
 sha256 = "69a76b4cd352dbdea61c63ed1e8d1e02083ee1773b3ced2a1c8cdf8c90fb2055"
 
 [[asset]]
+path = "apps/pdfcraft-cli/tests/fixtures/password-aes256.pdf"
+title = "One-page PDF encrypted with AES-256 (user password set)"
+author = "PdfCraft contributors"
+source = "Contributor-original: a generated one-page PDF, encrypted with `qpdf --encrypt` (qpdf 11.9.1, AES-256)"
+licence = "MIT OR Apache-2.0"
+licence_file = "LICENSE-MIT"
+kind = "document"
+usage = "Live worker tests (apps/pdfcraft-cli/tests/it/live_worker.rs): a password PDF is refused once and its grant ended"
+sha256 = "af53267b3ff6cf438af8fa14286f32110dd976535cbc7dfa6429cecfa3652a38"
+
+[[asset]]
 path = "crates/sign/tests/data/openssl-signed.pdf"
 title = "One-page PDF signed with OpenSSL CMS (adbe.pkcs7.detached) by the RSA test key"
 author = "PdfCraft contributors"
