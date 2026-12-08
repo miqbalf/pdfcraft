@@ -708,6 +708,10 @@ struct NcState {
     base: Vec<u8>,
     puts: Vec<Vec<u8>>,
     copies: Vec<String>,
+    /// Room closes, and those sent without `idle` (closed whatever tickets came).
+    closes: usize,
+    unconditional_closes: usize,
+    heartbeats: usize,
 }
 
 type Nc = Arc<Mutex<NcState>>;
@@ -750,7 +754,17 @@ async fn get_base(State(st): State<Nc>, Path(_room): Path<String>) -> Response {
     reply(StatusCode::OK, &[("X-Craft-Base-Sha256", pagepack::sha256_hex(&b))], b)
 }
 
-async fn ok(Path(_room): Path<String>) -> Response {
+async fn heartbeat(State(st): State<Nc>, Path(_room): Path<String>) -> Response {
+    st.lock().unwrap().heartbeats += 1;
+    reply(StatusCode::OK, &[], Vec::new())
+}
+
+async fn close(State(st): State<Nc>, Path(_room): Path<String>, uri: axum::http::Uri) -> Response {
+    let mut s = st.lock().unwrap();
+    s.closes += 1;
+    if !uri.query().unwrap_or("").contains("idle=") {
+        s.unconditional_closes += 1;
+    }
     reply(StatusCode::OK, &[], Vec::new())
 }
 
@@ -760,8 +774,8 @@ async fn fake_nextcloud(file: &[u8]) -> (SocketAddr, Nc) {
         .route(&format!("{PREFIX}/file/{{room}}"), get(get_file).put(put_file))
         .route(&format!("{PREFIX}/file/{{room}}/copy"), post(copy_file))
         .route(&format!("{PREFIX}/base/{{room}}"), get(get_base))
-        .route(&format!("{PREFIX}/room/{{room}}/heartbeat"), post(ok))
-        .route(&format!("{PREFIX}/room/{{room}}/close"), post(ok))
+        .route(&format!("{PREFIX}/room/{{room}}/heartbeat"), post(heartbeat))
+        .route(&format!("{PREFIX}/room/{{room}}/close"), post(close))
         .with_state(st.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -1110,4 +1124,44 @@ fn an_older_editors_page_edit_after_a_step_ends_the_session_with_the_update_text
     }
     assert!(notices.iter().any(|n| n == service::UPDATE_TEXT), "the editors are told: {notices:?}");
     assert!(!rig.editor.live.editable(), "and their session ended");
+}
+
+// ---- a password-protected file through the worker loop ------------------------------------------
+
+/// A password-protected PDF as qpdf writes one (AES-256), made from a synthetic one-page file:
+/// `qpdf --encrypt synthetic-user synthetic-owner 256 -- plain.pdf password-aes256.pdf` (qpdf 11.9.1).
+const QPDF_PASSWORD_PDF: &[u8] = include_bytes!("../fixtures/password-aes256.pdf");
+
+#[test]
+fn a_qpdf_password_pdf_is_refused_with_the_password_reason() {
+    assert_eq!(refused(QPDF_PASSWORD_PDF, &service_with(Arc::default())), PASSWORD_TEXT);
+}
+
+/// Prod 2026-12-08: a password PDF was re-notified by the app every five minutes for its whole
+/// grant, because the worker heartbeated, refused the file and left the grant live. Through the
+/// shared worker loop the worker now tries once and ends the grant (a close without `idle`), so
+/// the app has nothing to re-notify; nothing is written.
+#[tokio::test]
+async fn a_password_pdf_is_tried_once_and_its_grant_ended() {
+    let (addr, nc) = fake_nextcloud(QPDF_PASSWORD_PDF).await;
+    let secret = Secret::new("CRAFT_WORKER_SECRET", Some(&"w".repeat(64))).expect("secret");
+    let client = Nextcloud::new(&format!("http://{addr}"), Arc::new(secret)).expect("client");
+    let (_tx, rx) = tokio::sync::watch::channel(TOKEN.to_owned());
+    let files = RoomFiles::new(Arc::new(client), NC_ROOM.to_owned(), rx);
+    let relay_secret = Secret::new("CRAFT_RELAY_SECRET", Some(&"r".repeat(64))).expect("secret");
+    let relay = MemRelay::new();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let seen = connects.clone();
+    let connect = move |_join: craft_live_worker::Join| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let hub = relay.connect(SERVICE_UID, "Document service", true);
+        async move { Ok::<_, String>(hub) }
+    };
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    craft_live_worker::serve_grant(Arc::new(service_with(Arc::default())), &relay_secret, files, clock, connect).await;
+    let s = nc.lock().unwrap();
+    assert_eq!(connects.load(Ordering::SeqCst), 1, "one attempt");
+    assert_eq!(s.closes, 1, "the grant was ended");
+    assert_eq!(s.unconditional_closes, 1, "closed without idle, so a ticket just handed out cannot keep the grant live");
+    assert!(s.puts.is_empty() && s.copies.is_empty(), "nothing was written");
 }
