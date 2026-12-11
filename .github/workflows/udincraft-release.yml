@@ -7,6 +7,12 @@
 # publish: true, on main only, also tags udincraft-v<version>-<YYYYMMDD> and creates the GitHub
 # Release with SHA256SUMS.txt.
 #
+# Nightly dry run (schedule, cron 20 2 * * * UTC on main): only the Linux and Windows builds run, to find
+# release-only breakage before release day. macOS (slots kept for real releases), the notes and
+# publish jobs are skipped, so nothing is published; inputs are empty on schedule, so the
+# workflow_dispatch defaults are repeated as `inputs.x || '<default>'`. Replaces the schedule of
+# release.yml, which upstream's reusable release (storytold git deps only) could not run here.
+#
 # macOS runs on the Intel runner (macos-15-intel): arm64 runners were never assigned to this
 # account's jobs (DL1). The app is still universal: the arm64 half is cross-compiled.
 name: udinCraft release
@@ -17,6 +23,8 @@ on:
   push:
     branches: [ci/fork-release]
     paths: [.github/workflows/udincraft-release.yml]
+  schedule:
+    - cron: "20 2 * * *"
   workflow_dispatch:
     inputs:
       publish:
@@ -44,7 +52,7 @@ env:
   # The live_build input. Each build job checks it first and only then sets PDFCRAFT_LIVE_BUILD,
   # which is baked in at compile time (room schema pdfcraft/1_<id>; see
   # .github/scripts/udincraft-live-build.sh). A push run has no inputs: empty, no id.
-  LIVE_BUILD_INPUT: ${{ inputs.live_build }}
+  LIVE_BUILD_INPUT: ${{ inputs.live_build || '' }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
@@ -123,7 +131,7 @@ jobs:
 
   linux:
     name: Linux x86_64
-    if: github.repository_owner == 'miqbalf' && github.event_name == 'workflow_dispatch'
+    if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     # The oldest supported runner (glibc 2.35), so the binaries run on newer distros.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -204,7 +212,7 @@ jobs:
 
   windows:
     name: Windows x86_64
-    if: github.repository_owner == 'miqbalf' && github.event_name == 'workflow_dispatch'
+    if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
