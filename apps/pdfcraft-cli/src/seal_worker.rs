@@ -13,6 +13,7 @@
 //! and the certificate's fingerprint. Never document bytes, MACs, nonces or secrets.
 
 mod auth;
+mod fetch;
 mod routes;
 mod tsa;
 
@@ -61,11 +62,36 @@ pub(crate) struct Worker {
     pub dev_tsa: Option<tsa::DevTsa>,
     /// `--allow-http-tsa`: http:// timestamp services are taken (development only).
     pub allow_http_tsa: bool,
+    /// `--crl-file`: the instance CA's CRL, read again on every use (the host replaces it).
+    pub crl_file: Option<PathBuf>,
     nonces: Mutex<auth::NonceCache>,
     seals: Mutex<auth::RateLimit>,
 }
 
+/// The largest CRL file taken.
+pub const MAX_CRL: u64 = 4 * 1024 * 1024;
+
 impl Worker {
+    /// The instance CA's CRL as DER (a PEM `X509 CRL` block is decoded), or none when no
+    /// `--crl-file` was given or it cannot be read.
+    pub fn crl(&self) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let path = self.crl_file.as_ref()?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(MAX_CRL + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_CRL {
+            return None;
+        }
+        if bytes.first() == Some(&0x30) {
+            return Some(bytes);
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let body = text.split("-----BEGIN X509 CRL-----").nth(1)?.split("-----END X509 CRL-----").next()?;
+        let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(b64).ok()
+    }
+
     /// Count one seal call; false when the rate limit is reached.
     pub fn allow_seal(&self, now: Instant) -> bool {
         self.seals.lock().map(|mut r| r.allow(now)).unwrap_or(false)
@@ -81,10 +107,12 @@ struct Options {
     allow_http_tsa: bool,
     insecure_dev_tsa: bool,
     port_file: Option<PathBuf>,
+    crl_file: Option<PathBuf>,
 }
 
 fn options(args: &[String]) -> Result<Options, CliError> {
     let (mut listen, mut key_file, mut key_password_file, mut secret_file, mut port_file) = (None, None, None, None, None);
+    let mut crl_file = None;
     let (mut allow_readable_secrets, mut allow_http_tsa, mut insecure_dev_tsa) = (false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -95,6 +123,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
             "--key-password-file" => key_password_file = Some(PathBuf::from(value()?)),
             "--secret-file" => secret_file = Some(PathBuf::from(value()?)),
             "--port-file" => port_file = Some(PathBuf::from(value()?)),
+            "--crl-file" => crl_file = Some(PathBuf::from(value()?)),
             // Two development switches, one job each (N9): secret files group or others can read,
             // and http:// timestamp services. The instance and organisation come with each final
             // seal (ruling I1); the worker has none of its own.
@@ -114,6 +143,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
         allow_http_tsa,
         insecure_dev_tsa,
         port_file,
+        crl_file,
     })
 }
 
@@ -247,6 +277,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         key,
         dev_tsa,
         allow_http_tsa: o.allow_http_tsa,
+        crl_file: o.crl_file,
         nonces: Mutex::new(auth::NonceCache::default()),
         seals: Mutex::new(auth::RateLimit::new(MAX_SEALS, SEAL_WINDOW)),
     });

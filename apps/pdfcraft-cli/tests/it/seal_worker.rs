@@ -760,3 +760,55 @@ fn logs_never_contain_pdf_or_mac() {
     }
     assert!(!log.contains(SECRET));
 }
+
+/// DER that is not a CRL (the fixture's root key is not here to sign one): health must say
+/// so, and `/v1/crl` still serves the file as published.
+fn foreign_crl() -> Vec<u8> {
+    vec![0x30, 0x03, 0x02, 0x01, 0x01]
+}
+
+#[test]
+fn health_and_crl_report_the_instance_crl() {
+    let none = start("crl-none", &[]);
+    assert_eq!(none.get("/v1/health").json()["crl"]["configured"], false);
+    assert_eq!(none.get("/v1/crl").status, 404);
+
+    let dir = workdir("crl-file");
+    secrets(&dir, "test");
+    let path = dir.join("root.crl");
+    let w = start_in(&dir, &["--crl-file", path.to_str().expect("utf-8 path")]);
+    assert_eq!(w.get("/v1/health").json()["crl"]["status"], "missing", "a file not yet published");
+    std::fs::write(&path, foreign_crl()).expect("crl");
+    let h = w.get("/v1/health").json();
+    assert_eq!(h["crl"]["status"], "invalid", "read again on every call: {h}");
+    let r = w.get("/v1/crl");
+    assert_eq!(r.status, 200);
+    assert_eq!(unb64(&r.json()["crl"]), foreign_crl());
+}
+
+#[test]
+fn a_final_seal_whose_ltv_fails_still_completes_at_b_t() {
+    let w = start("ltv-fallback", &["--insecure-dev-tsa"]);
+    let base = prepared(&w);
+    let one = unb64(&w.post("/v1/seal", &seal_body(&base, 1, false, Some("https://tsa.test/"), json!({ "kind": "name" }))).json()["pdf"]);
+    let mut body = seal_body(&one, 2, true, Some("https://tsa.test/"), json!({ "kind": "name" }));
+    body["final"]["ltv"] = json!(true);
+    let r = w.post("/v1/seal", &body);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let j = r.json();
+    assert_eq!(j["ltv"]["level"], "B-T");
+    assert_eq!(j["ltv"]["error"], "crl_unavailable", "no --crl-file: the seal certificate has no revocation data");
+    assert_eq!(j["sha256"], j["sealed_sha256"], "the sealed file is kept as it is");
+    let pdf = unb64(&j["pdf"]);
+    assert!(pdf.starts_with(&one));
+
+    // The retry refuses the same way, and refuses a file without its final seal.
+    let retry = json!({ "pdf": b64(&pdf), "request_id": RID, "tsa_url": "https://tsa.test/", "date": "2026-11-24T09:06:00Z" });
+    let r = w.post("/v1/ltv", &retry);
+    assert_eq!(r.status, 503, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["error"], "crl_unavailable");
+    let unsealed = json!({ "pdf": b64(&one), "request_id": RID, "tsa_url": "https://tsa.test/", "date": "2026-11-24T09:06:00Z" });
+    assert_eq!(w.post("/v1/ltv", &unsealed).json()["error"], "not_sealed");
+    let no_tsa = json!({ "pdf": b64(&pdf), "request_id": RID, "date": "2026-11-24T09:06:00Z" });
+    assert_eq!(w.post("/v1/ltv", &no_tsa).json()["error"], "no_tsa");
+}

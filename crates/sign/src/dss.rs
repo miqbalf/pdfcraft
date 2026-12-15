@@ -27,84 +27,150 @@ fn vri_key(contents: &[u8]) -> String {
 /// Merge `evidence` into the catalog's `/DSS` (deduplicating byte-identical blobs against any
 /// existing store), add `/VRI` entries for every signature in the file, and return the file
 /// written incrementally.
+///
+/// An existing store only grows: its objects keep their numbers, its arrays keep every entry and
+/// gain the new evidence, and its `/VRI` entries stay as they are. A signature or document
+/// timestamp made after the store (a PAdES B-LTA archive timestamp) then sees the next store as
+/// added validation data, not as a rewrite of what it signed; nor is an earlier store left behind
+/// as a stray object that a validator judging later changes cannot place.
 pub fn embed(doc: &Document, evidence: &Evidence) -> Result<Vec<u8>, SignError> {
     let mut doc = doc.clone();
     let root = doc.root().ok_or_else(|| SignError::Pdf("the document has no catalog".into()))?;
+    let store_ref = doc.get(root).as_dict().and_then(|c| c.get(b"DSS").and_then(Object::as_ref));
     let existing = doc.get(root).as_dict().and_then(|c| c.get(b"DSS").cloned()).map(|d| doc.resolve(&d)).and_then(|d| d.as_dict().cloned());
 
     // What is already in the store, so the update only appends new bytes.
-    let mut certs: Vec<Vec<u8>> = Vec::new();
-    let mut ocsps: Vec<Vec<u8>> = Vec::new();
-    let mut crls: Vec<Vec<u8>> = Vec::new();
+    let mut lists = [List::new(b"Certs"), List::new(b"OCSPs"), List::new(b"CRLs")];
     if let Some(d) = &existing {
         let mut budget = MAX_EXISTING_EVIDENCE;
         // Shared by the three reads: a stream listed under two keys is decoded and charged once.
         let mut decoded = std::collections::HashMap::new();
-        pull(&doc, d, b"Certs", &mut certs, &mut budget, &mut decoded)?;
-        pull(&doc, d, b"OCSPs", &mut ocsps, &mut budget, &mut decoded)?;
-        pull(&doc, d, b"CRLs", &mut crls, &mut budget, &mut decoded)?;
-    }
-    let add = |list: &mut Vec<Vec<u8>>, blob: &[u8]| {
-        if !list.iter().any(|b| b.as_slice() == blob) {
-            list.push(blob.to_vec());
+        for list in &mut lists {
+            pull(&doc, d, list.key, &mut list.blobs, &mut budget, &mut decoded)?;
+            list.array = d.get(list.key).and_then(Object::as_ref);
+            list.items = d.get(list.key).map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned()).unwrap_or_default();
         }
-    };
-    for c in &evidence.certs {
-        add(&mut certs, c);
     }
-    for o in &evidence.ocsps {
-        add(&mut ocsps, o);
+    let [certs, ocsps, crls] = &mut lists;
+    for (list, new) in [(&mut *certs, &evidence.certs), (&mut *ocsps, &evidence.ocsps), (&mut *crls, &evidence.crls)] {
+        for blob in new {
+            if !list.blobs.iter().any(|b| b == blob) {
+                list.blobs.push(blob.clone());
+                let r = embed_stream(&mut doc, blob);
+                list.items.push(Object::Ref(r));
+            }
+        }
     }
-    for c in &evidence.crls {
-        add(&mut crls, c);
-    }
-    if certs.is_empty() && ocsps.is_empty() && crls.is_empty() {
+    if lists.iter().all(|l| l.blobs.is_empty()) {
         return Err(SignError::Pdf("no evidence to embed".into()));
     }
-    // New objects for everything we are adding; VRI points at the union.
-    let cert_refs: Vec<Object> = certs.iter().map(|c| Object::Ref(embed_stream(&mut doc, c))).collect();
-    let ocsp_refs: Vec<Object> = ocsps.iter().map(|o| Object::Ref(embed_stream(&mut doc, o))).collect();
-    let crl_refs: Vec<Object> = crls.iter().map(|c| Object::Ref(embed_stream(&mut doc, c))).collect();
-
-    let mut dss = Dict::new();
+    let mut dss = existing.clone().unwrap_or_default();
     // Only the entries ISO 32000-2 §12.8.4.3 (Table 260) defines: a validator judging later
     // changes under DocMDP P 1, or a lock's `/P 1`, accepts a store of these alone.
     dss.set(b"Type".to_vec(), Object::name("DSS"));
     // Each list is one indirect array the store and every signature's VRI entry point to, so the
-    // output does not grow with signatures times evidence.
-    let cert_list = Object::Ref(doc.add(Object::Array(cert_refs)));
-    let ocsp_list = (!ocsp_refs.is_empty()).then(|| Object::Ref(doc.add(Object::Array(ocsp_refs))));
-    let crl_list = (!crl_refs.is_empty()).then(|| Object::Ref(doc.add(Object::Array(crl_refs))));
-    dss.set(b"Certs".to_vec(), cert_list.clone());
-    if let Some(l) = &ocsp_list {
-        dss.set(b"OCSPs".to_vec(), l.clone());
+    // output does not grow with signatures times evidence. An indirect list is updated in place.
+    let mut refs: [Option<Object>; 3] = [None, None, None];
+    for (list, out) in lists.iter().zip(refs.iter_mut()) {
+        if list.items.is_empty() {
+            continue;
+        }
+        let r = match list.array {
+            Some(r) => {
+                doc.set(r, Object::Array(list.items.clone()));
+                r
+            }
+            None => doc.add(Object::Array(list.items.clone())),
+        };
+        dss.set(list.key.to_vec(), Object::Ref(r));
+        *out = Some(Object::Ref(r));
     }
-    if let Some(l) = &crl_list {
-        dss.set(b"CRLs".to_vec(), l.clone());
-    }
-    // Keep any existing /VRI entries, then cover every signature in the file.
+    let [cert_list, ocsp_list, crl_list] = refs;
+    // Keep any existing /VRI entries, then cover every signature that has none.
     let mut vri =
         existing.as_ref().and_then(|d| d.get(b"VRI").cloned()).map(|v| doc.resolve(&v)).and_then(|v| v.as_dict().cloned()).unwrap_or_default();
     for contents in crate::pdf::signature_contents(&doc) {
+        let key = vri_key(&contents).into_bytes();
+        if vri.contains(&key) {
+            continue;
+        }
         let mut e = Dict::new();
         e.set(b"Type".to_vec(), Object::name("VRI"));
-        e.set(b"Cert".to_vec(), cert_list.clone());
-        if let Some(l) = &ocsp_list {
-            e.set(b"OCSP".to_vec(), l.clone());
+        for (k, l) in [(&b"Cert"[..], &cert_list), (b"OCSP", &ocsp_list), (b"CRL", &crl_list)] {
+            if let Some(l) = l {
+                e.set(k.to_vec(), l.clone());
+            }
         }
-        if let Some(l) = &crl_list {
-            e.set(b"CRL".to_vec(), l.clone());
-        }
-        vri.set(vri_key(&contents).into_bytes(), Object::Dict(e));
+        vri.set(key, Object::Dict(e));
     }
     if !vri.is_empty() {
-        dss.set(b"VRI".to_vec(), Object::Dict(vri));
+        let vri_ref = existing.as_ref().and_then(|d| d.get(b"VRI").and_then(Object::as_ref));
+        match vri_ref {
+            Some(r) => doc.set(r, Object::Dict(vri)),
+            None => dss.set(b"VRI".to_vec(), Object::Dict(vri)),
+        }
     }
-    let dss_ref = doc.add(Object::Dict(dss));
-    doc.update_dict(root, |c| c.set(b"DSS".to_vec(), Object::Ref(dss_ref)))?;
+    match store_ref {
+        Some(r) => doc.set(r, Object::Dict(dss)),
+        None => {
+            let dss_ref = doc.add(Object::Dict(dss));
+            doc.update_dict(root, |c| c.set(b"DSS".to_vec(), Object::Ref(dss_ref)))?;
+        }
+    }
     // What the user removed again before this (a cleared redaction mark) stays out of the file,
     // as in a save; the store and everything in it are reachable from the catalog.
     Ok(pdfcraft_cos::write_incremental(&doc, &SaveOptions { drop_unlinked: true, ..SaveOptions::default() })?)
+}
+
+/// One of the store's evidence lists while [`embed`] extends it.
+struct List {
+    key: &'static [u8],
+    /// The evidence it holds, each content once.
+    blobs: Vec<Vec<u8>>,
+    /// Its array object, when it is one of its own.
+    array: Option<pdfcraft_cos::ObjRef>,
+    /// The array's entries as they are, then the new evidence.
+    items: Vec<Object>,
+}
+
+impl List {
+    fn new(key: &'static [u8]) -> Self {
+        Self { key, blobs: Vec::new(), array: None, items: Vec::new() }
+    }
+}
+
+/// Every certificate the signatures of `doc` carry: each signature's CMS certificates, those of
+/// the RFC 3161 token attached to it, and those of each document timestamp's token. What a
+/// B-LT store needs revocation data for. Deduplicated by their DER; unreadable signatures add
+/// nothing.
+pub fn signature_certificates(doc: &Document) -> Vec<crate::Certificate> {
+    let mut out: Vec<crate::Certificate> = Vec::new();
+    let mut add = |c: crate::Certificate| {
+        if !out.iter().any(|o| o.raw == c.raw) {
+            out.push(c);
+        }
+    };
+    for contents in crate::pdf::signature_contents(doc) {
+        // /Contents is zero-padded after the DER.
+        let Ok(sd) = crate::cms::SignedData::parse(trim_padding(&contents)) else { continue };
+        for c in sd.certificates {
+            add(c);
+        }
+        if let Some(token) = sd.signer.timestamp_token.as_deref() {
+            for c in crate::timestamp::token_certs(token) {
+                add(c);
+            }
+        }
+    }
+    out
+}
+
+/// The DER at the start of a zero-padded `/Contents`.
+fn trim_padding(contents: &[u8]) -> &[u8] {
+    match crate::der::Tlv::parse(contents) {
+        Ok((_, rest)) => &contents[..contents.len() - rest.len()],
+        Err(_) => contents,
+    }
 }
 
 /// Store one DER blob as a `/Type /Embed` stream.

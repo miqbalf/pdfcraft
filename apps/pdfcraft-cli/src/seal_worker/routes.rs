@@ -1,4 +1,4 @@
-//! The seal worker's five endpoints. Each takes the authenticated request body and gives a
+//! The seal worker's endpoints. Each takes the authenticated request body and gives a
 //! status and a JSON reply; PDFs travel base64 in `"pdf"`. A refusal is
 //! `{ "error": "<code>", "message": "<English sentence>" }`, and never carries the inner text of
 //! a library error.
@@ -46,7 +46,7 @@ fn refused(e: &EsignError) -> Reply {
     let code = e.code();
     let status = match code {
         "bad_graphic" | "graphic_too_large" => 400,
-        "tsa_unavailable" => 503,
+        "tsa_unavailable" | "crl_unavailable" | "revocation_unavailable" => 503,
         _ => 422,
     };
     // `Display` only: the `Debug` form of a signing error holds library text.
@@ -127,7 +127,14 @@ pub fn dispatch(worker: &Worker, method: &str, path: &str, body: &[u8]) -> Reply
             with_object(body, |o| seal(worker, o))
         }
         ("POST", "/v1/audit-pdf") => with_object(body, audit_pdf),
-        (_, "/v1/health" | "/v1/inspect" | "/v1/prepare" | "/v1/seal" | "/v1/audit-pdf") => {
+        ("GET", "/v1/crl") => crl(worker),
+        ("POST", "/v1/ltv") => {
+            if worker.key.is_some() && !worker.allow_seal(Instant::now()) {
+                return refusal(429, "rate_limited", "Too many signatures at once. Try again in a few seconds.");
+            }
+            with_object(body, |o| ltv(worker, o))
+        }
+        (_, "/v1/health" | "/v1/inspect" | "/v1/prepare" | "/v1/seal" | "/v1/audit-pdf" | "/v1/crl" | "/v1/ltv") => {
             refusal(405, "method_not_allowed", "This method is not allowed here.")
         }
         _ => refusal(404, "not_found", "There is no such endpoint."),
@@ -156,7 +163,40 @@ fn health(worker: &Worker) -> Reply {
             "chain_pem": key.chain_pem,
         },
         "root_pem": key.root_pem,
+        "crl": crl_health(worker, key),
     }))
+}
+
+fn iso(secs: i64) -> Value {
+    chrono::DateTime::from_timestamp(secs, 0).map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+}
+
+/// The instance CRL as health reports it: `configured` (a `--crl-file` was given), and when it
+/// can be read, its status for the seal certificate now and its update times.
+fn crl_health(worker: &Worker, key: &Key) -> Value {
+    if worker.crl_file.is_none() {
+        return json!({ "configured": false });
+    }
+    match worker.crl() {
+        None => json!({ "configured": true, "status": "missing" }),
+        Some(der) => {
+            let st = esign::crl_state(&der, &key.id, tsa::now_secs());
+            json!({
+                "configured": true,
+                "status": st.status,
+                "this_update": st.this_update.map_or(Value::Null, iso),
+                "next_update": st.next_update.map_or(Value::Null, iso),
+            })
+        }
+    }
+}
+
+/// `GET /v1/crl`: the instance CA's CRL (DER, base64) for the host to publish.
+fn crl(worker: &Worker) -> Reply {
+    match worker.crl() {
+        Some(der) => Reply::ok(json!({ "crl": b64(&der) })),
+        None => refusal(404, "no_crl", "This worker has no revocation list for its certificate authority."),
+    }
 }
 
 /// `POST /v1/inspect`: the PDF's state, its signatures checked against the seal's own root, so
@@ -268,6 +308,8 @@ struct FinalCall {
     date: String,
     instance: String,
     organisation: String,
+    /// Add B-LT data and the B-LTA archive timestamp after the final seal (needs a timestamp service).
+    ltv: bool,
 }
 
 fn seal_call(o: &Map<String, Value>) -> Field<SealCall> {
@@ -295,6 +337,11 @@ fn seal_call(o: &Map<String, Value>) -> Field<SealCall> {
                 date: string(&f, "date")?,
                 instance: named("instance")?,
                 organisation: named("organisation")?,
+                ltv: match f.get("ltv") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(bad_json("The field \"final.ltv\" is not true or false.")),
+                },
             })
         }
     };
@@ -332,27 +379,60 @@ fn seal(worker: &Worker, o: &Map<String, Value>) -> Reply {
     r
 }
 
+enum Authority<'w> {
+    None,
+    Dev(&'w tsa::DevTsa),
+    Http(HttpTsa),
+}
+
+fn authority_for<'w>(worker: &'w Worker, url: Option<&str>) -> Result<Authority<'w>, Reply> {
+    match (url, &worker.dev_tsa) {
+        (None, _) => Ok(Authority::None),
+        // The in-process test authority answers whatever address is set (the e2e stack's is http://).
+        (Some(_), Some(dev)) => Ok(Authority::Dev(dev)),
+        (Some(url), None) if !tsa::url_allowed(url, worker.allow_http_tsa) => Err(refusal(
+            400,
+            "bad_tsa_url",
+            "The timestamp service address must be an https:// URL with a host (http:// only on a development worker).",
+        )),
+        (Some(url), None) => Ok(Authority::Http(HttpTsa::new(url, tsa::TIMEOUT))),
+    }
+}
+
+/// The archive timestamp's field of request `rid`.
+fn archive_field(rid: u64) -> String {
+    format!("CraftOffice.R{rid}.Archive")
+}
+
+/// B-LT and B-LTA on a sealed file, with the worker's CRL and http fetching.
+fn extend_with(
+    worker: &Worker,
+    key: &Key,
+    bytes: &[u8],
+    rid: u64,
+    date: &str,
+    authority: &dyn pdfcraft_sign::TimestampAuthority,
+) -> Result<esign::Extended, EsignError> {
+    let crl = worker.crl();
+    let fetch = super::fetch::HttpFetch::new();
+    let field = archive_field(rid);
+    esign::extend(bytes, &key.id, &esign::Ltv { instance_crl: crl.as_deref(), fetch: &fetch, tsa: authority, date, field: &field })
+}
+
 fn seal_with(worker: &Worker, key: &Key, call: &SealCall) -> Reply {
     let graphic = match graphic_from_json(&call.graphic, &call.display_name) {
         Ok(g) => g,
         Err(e) => return refused(&e),
     };
     let http;
-    let authority: Option<&dyn pdfcraft_sign::TimestampAuthority> = match (&call.tsa_url, &worker.dev_tsa) {
-        (None, _) => None,
-        // The in-process test authority answers whatever address is set (the e2e stack's is http://).
-        (Some(_), Some(dev)) => Some(dev),
-        (Some(url), None) if !tsa::url_allowed(url, worker.allow_http_tsa) => {
-            return refusal(
-                400,
-                "bad_tsa_url",
-                "The timestamp service address must be an https:// URL with a host (http:// only on a development worker).",
-            );
-        }
-        (Some(url), None) => {
-            http = HttpTsa::new(url, tsa::TIMEOUT);
+    let authority: Option<&dyn pdfcraft_sign::TimestampAuthority> = match authority_for(worker, call.tsa_url.as_deref()) {
+        Ok(Authority::None) => None,
+        Ok(Authority::Dev(dev)) => Some(dev),
+        Ok(Authority::Http(h)) => {
+            http = h;
             Some(&http)
         }
+        Err(r) => return r,
     };
     let signer = SignerSeal {
         request_id: call.request_id,
@@ -371,20 +451,99 @@ fn seal_with(worker: &Worker, key: &Key, call: &SealCall) -> Reply {
     });
     match esign::seal(&call.pdf, &key.id, &signer, fin.as_ref(), authority) {
         Ok(s) => {
-            let mut r = Reply::ok(json!({
-                "pdf": b64(&s.bytes),
-                "sha256": s.sha256,
+            // B-LT and B-LTA after the final seal, when asked and a timestamp service is set. A
+            // failure keeps the B-T file: the request completes, and the host retries `/v1/ltv`.
+            let wants = call.final_seal.as_ref().is_some_and(|f| f.ltv);
+            let (bytes, sha256, ltv) = match (wants, authority, call.final_seal.as_ref()) {
+                (true, Some(a), Some(f)) => match extend_with(worker, key, &s.bytes, call.request_id, &f.date, a) {
+                    Ok(x) => (x.bytes, x.sha256, json!({ "level": "B-LTA", "certs": x.certs, "crls": x.crls, "ocsps": x.ocsps })),
+                    Err(e) => {
+                        super::log(format_args!("request {}: long-term validation not added ({})", call.request_id, e.code()));
+                        (s.bytes.clone(), s.sha256.clone(), json!({ "level": "B-T", "error": e.code() }))
+                    }
+                },
+                (true, None, _) => (s.bytes.clone(), s.sha256.clone(), json!({ "level": "B-B", "error": "no_tsa" })),
+                _ => (s.bytes.clone(), s.sha256.clone(), Value::Null),
+            };
+            let mut body = json!({
+                "pdf": b64(&bytes),
+                "sha256": sha256,
+                "sealed_sha256": s.sha256,
                 "after_signer_sha256": s.after_signer_sha256,
                 "cert_sha256": s.cert_sha256,
                 "byterange_sha256": s.byterange_sha256,
                 "timestamped": s.timestamped,
                 "signatures": summaries(&s.signatures),
-            }));
-            r.sha256_out = Some(s.sha256);
+            });
+            if !ltv.is_null() {
+                body["ltv"] = ltv;
+            }
+            let mut r = Reply::ok(body);
+            r.sha256_out = Some(sha256);
             r
         }
         Err(e) => refused(&e),
     }
+}
+
+/// `POST /v1/ltv`: B-LT and B-LTA on a completed request's file (`pdf`, `request_id`, `tsa_url`,
+/// `date`): the retry of a final seal whose extension failed. The request's final seal must be
+/// signed, and the file must not carry the archive timestamp yet (409 `already_extended`).
+fn ltv(worker: &Worker, o: &Map<String, Value>) -> Reply {
+    let Some(key) = &worker.key else {
+        return refusal(
+            503,
+            "key_not_loaded",
+            "The seal key is not loaded, so nothing can be signed. Ask an administrator to check the seal service.",
+        );
+    };
+    let parsed = (|| -> Field<_> { Ok((pdf(o)?, uint(o, "request_id")?, string(o, "date")?)) })();
+    let (bytes, rid, date) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let url = match o.get("tsa_url") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        _ => return refusal(400, "no_tsa", "Long-term validation needs a timestamp service address."),
+    };
+    let http;
+    let authority: &dyn pdfcraft_sign::TimestampAuthority = match authority_for(worker, Some(&url)) {
+        Ok(Authority::Dev(dev)) => dev,
+        Ok(Authority::Http(h)) => {
+            http = h;
+            &http
+        }
+        Ok(Authority::None) => return refusal(400, "no_tsa", "Long-term validation needs a timestamp service address."),
+        Err(r) => return r,
+    };
+    let sha_in = super::auth::sha256_hex(&bytes);
+    let mut r = (|| {
+        let report = match inspect_trusting(&bytes, std::slice::from_ref(&key.root)) {
+            Ok(i) => i,
+            Err(e) => return refused(&e),
+        };
+        let seal = esign::seal_field(rid);
+        if !report.signatures.iter().any(|s| s.field == seal && s.signed) {
+            return refusal(409, "not_sealed", "This request's final seal is not in the file.");
+        }
+        if esign::has_archive_timestamp(&bytes, &archive_field(rid)) {
+            return refusal(409, "already_extended", "This file already carries its long-term validation data.");
+        }
+        match extend_with(worker, key, &bytes, rid, &date, authority) {
+            Ok(x) => {
+                let mut r = Reply::ok(json!({
+                    "pdf": b64(&x.bytes), "sha256": x.sha256,
+                    "ltv": { "level": "B-LTA", "certs": x.certs, "crls": x.crls, "ocsps": x.ocsps },
+                }));
+                r.sha256_out = Some(x.sha256);
+                r
+            }
+            Err(e) => refused(&e),
+        }
+    })();
+    r.request_id = Some(rid);
+    r.sha256_in = Some(sha_in);
+    r
 }
 
 /// `POST /v1/audit-pdf`: the printable audit trail.

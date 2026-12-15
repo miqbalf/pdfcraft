@@ -634,6 +634,123 @@ pub fn timestamp_document(doc: &Document, tsa: &dyn crate::timestamp::TimestampA
     Ok(out)
 }
 
+/// Append a document timestamp in its own invisible signature field (`field`, on the first
+/// page): the form PAdES B-LTA archive timestamps take, so validators that list signatures by
+/// their fields (poppler, EU DSS, Acrobat) see it. Otherwise as [`timestamp_document`]: the
+/// token covers the whole file and the transport is the caller's. The widget has no area and is
+/// hidden (`/F` Hidden | Print | Locked), so it draws nothing.
+pub fn timestamp_document_in_field(
+    doc: &Document,
+    tsa: &dyn crate::timestamp::TimestampAuthority,
+    date: &str,
+    field: &str,
+) -> Result<Vec<u8>, SignError> {
+    if doc.encryption_changed() {
+        return Err(SignError::Pdf("save the document's new security settings before signing it".into()));
+    }
+    if doc.permissions().is_some_and(|p| !p.fill_forms()) {
+        return Err(SignError::Pdf(
+            "the document's security settings don't allow signing; open it with the permissions password to timestamp it".into(),
+        ));
+    }
+    let mut doc = doc.clone();
+    doc.free_unlinked_additions();
+    let root = doc.root().ok_or_else(|| SignError::Pdf("the document has no catalog".into()))?;
+    if sig_fields(&doc).iter().any(|f| f.name == field) {
+        return Err(SignError::Pdf(format!("there is already a signature field {field:?}")));
+    }
+    let mut v = Dict::new();
+    v.set(b"Type".to_vec(), Object::name("DocTimeStamp"));
+    v.set(b"Filter".to_vec(), Object::name("Adobe.PPKLite"));
+    v.set(b"SubFilter".to_vec(), Object::name("ETSI.RFC3161"));
+    v.set(b"ByteRange".to_vec(), Object::Array([0].iter().chain(BR_MARK.iter()).map(|n| Object::Int(*n)).collect()));
+    v.set(b"Contents".to_vec(), Object::String(PdfString { bytes: vec![0; TOKEN_RESERVE], hex: true }));
+    v.set(b"M".to_vec(), PdfString::literal(date.as_bytes().to_vec()));
+    let mut app = Dict::new();
+    app.set(b"Name".to_vec(), Object::name("PdfCraft"));
+    let mut build = Dict::new();
+    build.set(b"App".to_vec(), Object::Dict(app));
+    v.set(b"Prop_Build".to_vec(), Object::Dict(build));
+    let sig = doc.add(Object::Dict(v));
+    let pages = pdfcraft_annot::page_refs(&doc).map_err(|e| SignError::Pdf(e.to_string()))?;
+    let page = *pages.first().ok_or_else(|| SignError::Pdf("the document has no page".into()))?;
+    let mut w = Dict::new();
+    w.set(b"Type".to_vec(), Object::name("Annot"));
+    w.set(b"Subtype".to_vec(), Object::name("Widget"));
+    w.set(b"FT".to_vec(), Object::name("Sig"));
+    w.set(b"T".to_vec(), PdfString::text(field));
+    if text(&doc, &w, b"T").is_none() {
+        return Err(SignError::Pdf("a signature field needs a name that isn't blank".into()));
+    }
+    w.set(b"V".to_vec(), Object::Ref(sig));
+    w.set(b"Rect".to_vec(), Object::Array(vec![Object::Real(0.0); 4]));
+    w.set(b"P".to_vec(), Object::Ref(page));
+    // Hidden + Print + Locked: no area, nothing drawn.
+    w.set(b"F".to_vec(), Object::Int(2 | 4 | 128));
+    let wr = doc.add(Object::Dict(w));
+    let pd = doc.get(page).as_dict().cloned().unwrap_or_default();
+    match pd.get(b"Annots") {
+        Some(Object::Ref(ar)) => {
+            let mut a = doc.get(*ar).as_array().cloned().unwrap_or_default();
+            a.push(Object::Ref(wr));
+            doc.set(*ar, Object::Array(a));
+        }
+        other => {
+            let mut a = other.and_then(|o| o.as_array().cloned()).unwrap_or_default();
+            a.push(Object::Ref(wr));
+            doc.update_dict(page, |d| d.set(b"Annots".to_vec(), Object::Array(a)))?;
+        }
+    }
+    let catalog = doc.get(root).as_dict().cloned().unwrap_or_default();
+    let (af_ref, mut af) = match catalog.get(b"AcroForm") {
+        Some(Object::Ref(r)) => (Some(*r), doc.get(*r).as_dict().cloned().unwrap_or_default()),
+        Some(Object::Dict(d)) => (None, d.clone()),
+        _ => (None, Dict::new()),
+    };
+    let mut fields = match af.get(b"Fields") {
+        Some(Object::Ref(r)) => doc.get(*r).as_array().cloned().unwrap_or_default(),
+        Some(Object::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    fields.push(Object::Ref(wr));
+    match af.get(b"Fields") {
+        // An indirect /Fields array is updated in place, so the AcroForm itself does not change.
+        Some(Object::Ref(r)) => {
+            let r = *r;
+            doc.set(r, Object::Array(fields));
+        }
+        _ => af.set(b"Fields".to_vec(), Object::Array(fields)),
+    }
+    if af.get(b"SigFlags").and_then(Object::as_int) != Some(3) {
+        af.set(b"SigFlags".to_vec(), Object::Int(3));
+    }
+    match af_ref {
+        Some(r) => doc.set(r, Object::Dict(af)),
+        None => doc.update_dict(root, |c| c.set(b"AcroForm".to_vec(), Object::Dict(af)))?,
+    }
+    let save = SaveOptions { mod_date: Some(date.to_string()), object_streams: false, drop_unlinked: true, ..SaveOptions::default() };
+    let mut out = pdfcraft_cos::write_incremental(&doc, &save)?;
+    let (br_at, gap) = locate(&out, TOKEN_RESERVE)?;
+    let (start, end) = gap;
+    let ranges = [0usize, start, end, out.len() - end];
+    let mut br_text = format!("0 {} {} {}", ranges[1], ranges[2], ranges[3]).into_bytes();
+    let width = format!("0 {} {} {}", BR_MARK[0], BR_MARK[1], BR_MARK[2]).len();
+    if br_text.len() > width {
+        return Err(SignError::Pdf("the document is too large to timestamp".into()));
+    }
+    br_text.resize(width, b' ');
+    out[br_at..br_at + width].copy_from_slice(&br_text);
+    let q = crate::timestamp::TimestampQuery::new(DigestAlg::Sha256, DigestAlg::Sha256.digest(&[&out[..start], &out[end..]]))?;
+    let resp = tsa.timestamp(&q.encode()?)?;
+    let token = crate::timestamp::parse_response(&resp, &q)?;
+    let hex: Vec<u8> = token.raw.iter().flat_map(|b| format!("{b:02X}").into_bytes()).collect();
+    if hex.len() > TOKEN_RESERVE * 2 {
+        return Err(SignError::Pdf("the timestamp token does not fit its placeholder".into()));
+    }
+    out[start + 1..start + 1 + hex.len()].copy_from_slice(&hex);
+    Ok(out)
+}
+
 /// Find the placeholders in the written file: the offset of the ByteRange numbers, and the
 /// `<…>` hex string's span. The ByteRange marker is unique; the Contents placeholder is the one
 /// in the same object (a full save may renumber objects, so they are not found by number).
