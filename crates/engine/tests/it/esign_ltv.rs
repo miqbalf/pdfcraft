@@ -130,14 +130,15 @@ fn pki() -> Pki {
     Pki { root, seal, tsa_root, tsa }
 }
 
-/// The TSA signs with its leaf only: its root must come through the AIA issuer address.
-struct TestTsa<'a>(&'a Party);
+/// The TSA signs with its leaf and the chain given (none for the test PKI's TSA: its root must
+/// come through the AIA issuer address).
+struct TestTsa<'a>(&'a Party, &'a [Certificate]);
 
 impl TimestampAuthority for TestTsa<'_> {
     fn timestamp(&self, request: &[u8]) -> Result<Vec<u8>, SignError> {
         let q = parse_request(request)?;
         respond(
-            TimestampSigner { key: &self.0.key, certificate: &self.0.cert, chain: &[], digest: DigestAlg::Sha256 },
+            TimestampSigner { key: &self.0.key, certificate: &self.0.cert, chain: self.1, digest: DigestAlg::Sha256 },
             TimestampIssuance {
                 query: &q,
                 policy: "1.2.3.4",
@@ -178,6 +179,11 @@ fn form() -> Vec<u8> {
 
 /// A one-signer request, signed and sealed (B-T) by the test PKI.
 fn sealed(p: &Pki) -> Vec<u8> {
+    sealed_by(p, &TestTsa(&p.tsa, &[]))
+}
+
+/// The same, timestamped by `tsa`.
+fn sealed_by(p: &Pki, tsa: &dyn TimestampAuthority) -> Vec<u8> {
     let header = AuditHeader {
         request_id: RID,
         title: "Contract".into(),
@@ -200,8 +206,7 @@ fn sealed(p: &Pki) -> Vec<u8> {
         date: SEALED_AT,
     };
     let fin = FinalSeal { completed_text: "Completed", date: SEALED_AT, instance: "workspace.test", organisation: "Test Org" };
-    let tsa = TestTsa(&p.tsa);
-    seal(&prepared, &p.seal, &signer, Some(&fin), Some(&tsa)).expect("seals").bytes
+    seal(&prepared, &p.seal, &signer, Some(&fin), Some(tsa)).expect("seals").bytes
 }
 
 /// Fetching that answers the TSA's CRL and issuer (and OCSP when `ocsp`).
@@ -222,8 +227,17 @@ fn instance_crl(p: &Pki) -> Vec<u8> {
 }
 
 fn run(p: &Pki, bytes: &[u8], crl: Option<&[u8]>, fetch: &FakeFetch) -> Result<pdfcraft_engine::esign::Extended, EsignError> {
-    let tsa = TestTsa(&p.tsa);
-    extend(bytes, &p.seal, &Ltv { instance_crl: crl, fetch, tsa: &tsa, date: LTV_AT, field: ARCHIVE })
+    run_by(p, bytes, crl, fetch, &TestTsa(&p.tsa, &[]))
+}
+
+fn run_by(
+    p: &Pki,
+    bytes: &[u8],
+    crl: Option<&[u8]>,
+    fetch: &FakeFetch,
+    tsa: &dyn TimestampAuthority,
+) -> Result<pdfcraft_engine::esign::Extended, EsignError> {
+    extend(bytes, &p.seal, &Ltv { instance_crl: crl, fetch, tsa, date: LTV_AT, field: ARCHIVE })
 }
 
 /// The store's arrays, decoded, and its number of VRI entries.
@@ -326,4 +340,65 @@ fn crl_state_tells_good_stale_and_foreign_apart() {
     assert_eq!(crl_state(&crl(&p.root, None, t(2026, 10, 1), t(2026, 11, 1)), &p.seal, now).status, "stale");
     assert_eq!(crl_state(&crl(&p.tsa_root, None, t(2026, 11, 20), t(2026, 12, 20)), &p.seal, now).status, "invalid");
     assert_eq!(crl_state(b"not a crl", &p.seal, now).status, "invalid");
+}
+
+/// A CRL distribution point extension for `url`.
+fn crl_dp(url: &str) -> Vec<u8> {
+    ext("2.5.29.31", false, &der::seq(&[&der::seq(&[&der::tlv(tag::ctx(0), &der::tlv(tag::ctx(0), &uri(url)))])]))
+}
+
+/// An AIA extension with an OCSP responder only (no "CA Issuers" address).
+fn aia_ocsp(url: &str) -> Vec<u8> {
+    ext("1.3.6.1.5.5.7.1.1", false, &der::seq(&[&der::seq(&[&der::oid("1.3.6.1.5.5.7.48.1"), &uri(url)])]))
+}
+
+#[test]
+fn a_cross_signed_tsa_root_whose_issuer_is_absent_ends_the_chain() {
+    // As Sectigo's tokens: signer, CA, and a root that is a cross-certificate from a CA the token
+    // does not carry and no AIA "CA Issuers" address names.
+    let p = pki();
+    let absent = issue("Absent Old Root", 20, None, &ca_exts());
+    let mut cross_exts = ca_exts();
+    cross_exts.extend([crl_dp("http://old.test/root.crl"), aia_ocsp("http://old.test/ocsp")]);
+    let cross = issue("Cross-signed TSA Root", 21, Some(&absent), &cross_exts);
+    let mut ca_exts2 = ca_exts();
+    ca_exts2.extend([crl_dp("http://x.test/root.crl"), aia_ocsp("http://x.test/ocsp")]);
+    let ca = issue("Cross TSA CA", 22, Some(&cross), &ca_exts2);
+    let signer_exts =
+        vec![ext("2.5.29.37", true, &der::seq(&[&der::oid("1.3.6.1.5.5.7.3.8")])), crl_dp("http://x.test/ca.crl"), aia_ocsp("http://x.test/ocsp")];
+    let signer = issue("Cross TSA signer", 23, Some(&ca), &signer_exts);
+    let chain = [ca.cert.clone(), cross.cert.clone()];
+    let tsa = TestTsa(&signer, &chain);
+
+    let mut f = FakeFetch::default();
+    let ca_crl = crl(&ca, None, t(2026, 11, 20), t(2026, 12, 20));
+    let root_crl = crl(&cross, None, t(2026, 11, 20), t(2026, 12, 20));
+    f.get.insert("http://x.test/ca.crl".into(), ca_crl.clone());
+    f.get.insert("http://x.test/root.crl".into(), root_crl.clone());
+
+    let input = sealed_by(&p, &tsa);
+    let out = run_by(&p, &input, Some(&instance_crl(&p)), &f, &tsa).expect("extends: the cross-certificate is the top of its chain");
+    let s = store(&out.bytes);
+    for c in [&signer.cert.raw, &ca.cert.raw, &cross.cert.raw] {
+        assert!(s.certs.contains(c), "every certificate of the TSA chain is in the store");
+    }
+    assert!(!s.certs.contains(&absent.cert.raw));
+    assert!(s.crls.contains(&ca_crl), "the signer's CRL is in the store");
+    assert!(s.crls.contains(&root_crl), "the TSA CA's CRL is in the store");
+}
+
+#[test]
+fn an_end_entity_tsa_certificate_without_a_findable_issuer_still_fails() {
+    let p = pki();
+    let absent = issue("Absent TSA CA", 30, None, &ca_exts());
+    let signer_exts =
+        vec![ext("2.5.29.37", true, &der::seq(&[&der::oid("1.3.6.1.5.5.7.3.8")])), crl_dp("http://y.test/ca.crl"), aia_ocsp("http://y.test/ocsp")];
+    let signer = issue("Orphan TSA signer", 31, Some(&absent), &signer_exts);
+    assert!(!signer.cert.is_ca);
+    let tsa = TestTsa(&signer, &[]);
+    let mut f = FakeFetch::default();
+    f.get.insert("http://y.test/ca.crl".into(), crl(&absent, None, t(2026, 11, 20), t(2026, 12, 20)));
+    let input = sealed_by(&p, &tsa);
+    let e = run_by(&p, &input, Some(&instance_crl(&p)), &f, &tsa).unwrap_err();
+    assert_eq!(e.code(), "revocation_unavailable");
 }

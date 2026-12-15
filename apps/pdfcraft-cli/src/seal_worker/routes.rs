@@ -53,6 +53,15 @@ fn refused(e: &EsignError) -> Reply {
     refusal(status, code, &e.to_string())
 }
 
+/// The detail of an extension failure, for the worker's log only: the certificate a
+/// `revocation_unavailable` is about (its subject; no key or secret), else the `Display` text.
+fn failure_detail(e: &EsignError) -> String {
+    match e {
+        EsignError::RevocationUnavailable(what) => what.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn bad_json(message: &str) -> Reply {
     refusal(400, "bad_json", message)
 }
@@ -458,7 +467,12 @@ fn seal_with(worker: &Worker, key: &Key, call: &SealCall) -> Reply {
                 (true, Some(a), Some(f)) => match extend_with(worker, key, &s.bytes, call.request_id, &f.date, a) {
                     Ok(x) => (x.bytes, x.sha256, json!({ "level": "B-LTA", "certs": x.certs, "crls": x.crls, "ocsps": x.ocsps })),
                     Err(e) => {
-                        super::log(format_args!("request {}: long-term validation not added ({})", call.request_id, e.code()));
+                        super::log(format_args!(
+                            "request {}: long-term validation not added ({}: {})",
+                            call.request_id,
+                            e.code(),
+                            failure_detail(&e)
+                        ));
                         (s.bytes.clone(), s.sha256.clone(), json!({ "level": "B-T", "error": e.code() }))
                     }
                 },
@@ -538,7 +552,10 @@ fn ltv(worker: &Worker, o: &Map<String, Value>) -> Reply {
                 r.sha256_out = Some(x.sha256);
                 r
             }
-            Err(e) => refused(&e),
+            Err(e) => {
+                super::log(format_args!("request {rid}: long-term validation not added ({}: {})", e.code(), failure_detail(&e)));
+                refused(&e)
+            }
         }
     })();
     r.request_id = Some(rid);

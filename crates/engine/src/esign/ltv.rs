@@ -5,7 +5,8 @@
 //!
 //! The evidence: every certificate the signatures carry (the seal's chain, each timestamp
 //! token's chain, completed through the AIA "CA Issuers" address when a token lacks an issuer),
-//! and for every certificate but a root, revocation data that was checked here first: the
+//! and for every certificate but a root (self-signed, or a CA certificate whose issuer cannot be
+//! had, such as a cross-signed root), revocation data that was checked here first: the
 //! instance CA's CRL (given by the host) for certificates it issued, else the CRL from the
 //! certificate's distribution point, else an OCSP answer from its AIA responder. A revoked
 //! certificate refuses the extension; evidence that cannot be had or does not verify makes it
@@ -232,8 +233,12 @@ fn collect(start: Vec<Certificate>, id: &DigitalId, ltv: &Ltv<'_>, fetch: &Budge
             Some(issuer) => issuer.clone(),
             None => {
                 let mut found = None;
+                let mut unanswered = false;
                 for url in ca_issuer_urls(&cert) {
-                    let Some(bytes) = fetch.get(&url) else { continue };
+                    let Some(bytes) = fetch.get(&url) else {
+                        unanswered = true;
+                        continue;
+                    };
                     for c in pdfcraft_sign::x509::load_certificates(&bytes).unwrap_or_default() {
                         if c.subject.raw == cert.issuer.raw && cert.signed_by(&c.public_key) && !pool.iter().any(|p| p.raw == c.raw) {
                             found.get_or_insert_with(|| c.clone());
@@ -244,7 +249,19 @@ fn collect(start: Vec<Certificate>, id: &DigitalId, ltv: &Ltv<'_>, fetch: &Budge
                         break;
                     }
                 }
-                found.ok_or_else(|| EsignError::RevocationUnavailable(format!("no issuer for {}", cert.subject.display())))?
+                match found {
+                    Some(issuer) => issuer,
+                    // A CA certificate whose issuer is nowhere to be had is the top of its chain:
+                    // timestamp tokens often end in a cross-signed root (Sectigo's Time Stamping
+                    // Root R46, issued by USERTrust RSA, which the token does not carry and no AIA
+                    // "CA Issuers" address names). Validators anchor at that root's self-signed
+                    // twin, so the cross-certificate's own revocation is not needed: it stays in
+                    // the store and its check is skipped. An issuer address that did not answer
+                    // is a failure to retry, not a top; an end-entity certificate always needs
+                    // its issuer.
+                    None if cert.is_ca && !unanswered => continue,
+                    None => return Err(EsignError::RevocationUnavailable(format!("no issuer for {}", cert.subject.display()))),
+                }
             }
         };
         // The seal certificate (and anything else the instance CA issued): the host's CRL.
