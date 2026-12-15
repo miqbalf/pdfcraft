@@ -184,6 +184,11 @@ fn sealed(p: &Pki) -> Vec<u8> {
 
 /// The same, timestamped by `tsa`.
 fn sealed_by(p: &Pki, tsa: &dyn TimestampAuthority) -> Vec<u8> {
+    sealed_with(p, Some(tsa))
+}
+
+/// The same, timestamped by `tsa` when given (else B-B: the signatures' time is their `/M`).
+fn sealed_with(p: &Pki, tsa: Option<&dyn TimestampAuthority>) -> Vec<u8> {
     let header = AuditHeader {
         request_id: RID,
         title: "Contract".into(),
@@ -206,7 +211,7 @@ fn sealed_by(p: &Pki, tsa: &dyn TimestampAuthority) -> Vec<u8> {
         date: SEALED_AT,
     };
     let fin = FinalSeal { completed_text: "Completed", date: SEALED_AT, instance: "workspace.test", organisation: "Test Org" };
-    seal(&prepared, &p.seal, &signer, Some(&fin), Some(tsa)).expect("seals").bytes
+    seal(&prepared, &p.seal, &signer, Some(&fin), tsa).expect("seals").bytes
 }
 
 /// Fetching that answers the TSA's CRL and issuer (and OCSP when `ocsp`).
@@ -222,8 +227,10 @@ fn fetcher(p: &Pki, with_crl: bool, with_ocsp: bool) -> FakeFetch {
     f
 }
 
+/// The instance CRL as the host publishes it after the final seal: issued after the seal
+/// signatures' timestamps (12:00:05) and before the extension (12:00:30).
 fn instance_crl(p: &Pki) -> Vec<u8> {
-    crl(&p.root, None, t(2026, 11, 20), t(2026, 12, 20))
+    crl(&p.root, None, Time { hour: 12, minute: 0, second: 10, ..t(2026, 11, 23) }, t(2026, 12, 20))
 }
 
 fn run(p: &Pki, bytes: &[u8], crl: Option<&[u8]>, fetch: &FakeFetch) -> Result<pdfcraft_engine::esign::Extended, EsignError> {
@@ -237,7 +244,19 @@ fn run_by(
     fetch: &FakeFetch,
     tsa: &dyn TimestampAuthority,
 ) -> Result<pdfcraft_engine::esign::Extended, EsignError> {
-    extend(bytes, &p.seal, &Ltv { instance_crl: crl, fetch, tsa, date: LTV_AT, field: ARCHIVE })
+    run_with(p, bytes, crl, fetch, tsa, &[])
+}
+
+/// The same, with `issuers` as the host's CA bundle.
+fn run_with(
+    p: &Pki,
+    bytes: &[u8],
+    crl: Option<&[u8]>,
+    fetch: &FakeFetch,
+    tsa: &dyn TimestampAuthority,
+    issuers: &[Certificate],
+) -> Result<pdfcraft_engine::esign::Extended, EsignError> {
+    extend(bytes, &p.seal, &Ltv { instance_crl: crl, fetch, issuers, tsa, date: LTV_AT, field: ARCHIVE })
 }
 
 /// The store's arrays, decoded, and its number of VRI entries.
@@ -334,7 +353,7 @@ fn a_revoked_seal_certificate_refuses_the_extension() {
 fn crl_state_tells_good_stale_and_foreign_apart() {
     let p = pki();
     let now = 1_795_420_800; // 2026-11-23T08:00:00Z
-    let good = crl_state(&instance_crl(&p), &p.seal, now);
+    let good = crl_state(&crl(&p.root, None, t(2026, 11, 20), t(2026, 12, 20)), &p.seal, now);
     assert_eq!(good.status, "good");
     assert!(good.next_update.is_some_and(|n| n > now));
     assert_eq!(crl_state(&crl(&p.root, None, t(2026, 10, 1), t(2026, 11, 1)), &p.seal, now).status, "stale");
@@ -352,11 +371,18 @@ fn aia_ocsp(url: &str) -> Vec<u8> {
     ext("1.3.6.1.5.5.7.1.1", false, &der::seq(&[&der::seq(&[&der::oid("1.3.6.1.5.5.7.48.1"), &uri(url)])]))
 }
 
-#[test]
-fn a_cross_signed_tsa_root_whose_issuer_is_absent_ends_the_chain() {
-    // As Sectigo's tokens: signer, CA, and a root that is a cross-certificate from a CA the token
-    // does not carry and no AIA "CA Issuers" address names.
-    let p = pki();
+/// As Sectigo's tokens: signer, CA, and a root that is a cross-certificate from a CA the token
+/// does not carry and no AIA "CA Issuers" address names (Sectigo's Time Stamping Root R46, issued
+/// by USERTrust RSA). The cross-certificate's CRL is at `http://old.test/root.crl`.
+struct Cross {
+    absent: Party,
+    cross: Party,
+    ca: Party,
+    signer: Party,
+    chain: [Certificate; 2],
+}
+
+fn cross_chain() -> Cross {
     let absent = issue("Absent Old Root", 20, None, &ca_exts());
     let mut cross_exts = ca_exts();
     cross_exts.extend([crl_dp("http://old.test/root.crl"), aia_ocsp("http://old.test/ocsp")]);
@@ -368,23 +394,99 @@ fn a_cross_signed_tsa_root_whose_issuer_is_absent_ends_the_chain() {
         vec![ext("2.5.29.37", true, &der::seq(&[&der::oid("1.3.6.1.5.5.7.3.8")])), crl_dp("http://x.test/ca.crl"), aia_ocsp("http://x.test/ocsp")];
     let signer = issue("Cross TSA signer", 23, Some(&ca), &signer_exts);
     let chain = [ca.cert.clone(), cross.cert.clone()];
-    let tsa = TestTsa(&signer, &chain);
+    Cross { absent, cross, ca, signer, chain }
+}
 
+/// The CRLs of the cross chain's signer and CA, answered.
+fn cross_fetcher(x: &Cross) -> (FakeFetch, Vec<u8>, Vec<u8>) {
     let mut f = FakeFetch::default();
-    let ca_crl = crl(&ca, None, t(2026, 11, 20), t(2026, 12, 20));
-    let root_crl = crl(&cross, None, t(2026, 11, 20), t(2026, 12, 20));
+    let ca_crl = crl(&x.ca, None, t(2026, 11, 20), t(2026, 12, 20));
+    let root_crl = crl(&x.cross, None, t(2026, 11, 20), t(2026, 12, 20));
     f.get.insert("http://x.test/ca.crl".into(), ca_crl.clone());
     f.get.insert("http://x.test/root.crl".into(), root_crl.clone());
+    (f, ca_crl, root_crl)
+}
+
+#[test]
+fn a_cross_signed_tsa_root_whose_issuer_is_absent_ends_the_chain() {
+    let p = pki();
+    let x = cross_chain();
+    let tsa = TestTsa(&x.signer, &x.chain);
+    let (f, ca_crl, root_crl) = cross_fetcher(&x);
 
     let input = sealed_by(&p, &tsa);
     let out = run_by(&p, &input, Some(&instance_crl(&p)), &f, &tsa).expect("extends: the cross-certificate is the top of its chain");
     let s = store(&out.bytes);
-    for c in [&signer.cert.raw, &ca.cert.raw, &cross.cert.raw] {
+    for c in [&x.signer.cert.raw, &x.ca.cert.raw, &x.cross.cert.raw] {
         assert!(s.certs.contains(c), "every certificate of the TSA chain is in the store");
     }
-    assert!(!s.certs.contains(&absent.cert.raw));
+    assert!(!s.certs.contains(&x.absent.cert.raw));
     assert!(s.crls.contains(&ca_crl), "the signer's CRL is in the store");
     assert!(s.crls.contains(&root_crl), "the TSA CA's CRL is in the store");
+}
+
+#[test]
+fn a_cross_signed_tsa_root_whose_issuer_is_in_the_ca_bundle_gets_its_revocation_checked() {
+    let p = pki();
+    let x = cross_chain();
+    let tsa = TestTsa(&x.signer, &x.chain);
+    let (mut f, ca_crl, root_crl) = cross_fetcher(&x);
+    let cross_crl = crl(&x.absent, None, t(2026, 11, 20), t(2026, 12, 20));
+    f.get.insert("http://old.test/root.crl".into(), cross_crl.clone());
+    let unrelated = issue("Unrelated Bundle Root", 40, None, &ca_exts());
+    let bundle = [unrelated.cert.clone(), x.absent.cert.clone()];
+
+    let input = sealed_by(&p, &tsa);
+    let out = run_with(&p, &input, Some(&instance_crl(&p)), &f, &tsa, &bundle).expect("extends up to the bundle's root");
+    let s = store(&out.bytes);
+    for c in [&x.signer.cert.raw, &x.ca.cert.raw, &x.cross.cert.raw, &x.absent.cert.raw] {
+        assert!(s.certs.contains(c), "every certificate up to the bundle's root is in the store");
+    }
+    assert!(!s.certs.contains(&unrelated.cert.raw), "a bundle certificate no chain uses stays out");
+    for c in [&ca_crl, &root_crl, &cross_crl] {
+        assert!(s.crls.contains(c), "every CRL of the chain is in the store, the cross-certificate's included");
+    }
+}
+
+#[test]
+fn a_cross_certificate_whose_bundle_issuer_is_known_but_whose_revocation_cannot_be_had_fails() {
+    let p = pki();
+    let x = cross_chain();
+    let tsa = TestTsa(&x.signer, &x.chain);
+    let (f, _, _) = cross_fetcher(&x);
+    let input = sealed_by(&p, &tsa);
+    let e = run_with(&p, &input, Some(&instance_crl(&p)), &f, &tsa, std::slice::from_ref(&x.absent.cert)).unwrap_err();
+    assert_eq!(e.code(), "revocation_unavailable", "an issuer that is known needs the cross-certificate's revocation data");
+}
+
+#[test]
+fn an_instance_crl_not_newer_than_the_last_seal_signature_is_stale() {
+    let p = pki();
+    let input = sealed(&p);
+    let f = fetcher(&p, true, false);
+    // Current at the extension and the root's, but issued before the seal signatures' timestamps.
+    let before = crl(&p.root, None, t(2026, 11, 20), t(2026, 12, 20));
+    let e = run(&p, &input, Some(&before), &f).unwrap_err();
+    assert_eq!(e.code(), "crl_stale");
+    let message = e.to_string();
+    assert!(message.contains("2026-11-20T00:00:00Z") && message.contains("2026-11-23T12:00:05Z"), "{message}");
+    // Strictly later: a CRL issued in the same second as the timestamp is not newer.
+    let same = crl(&p.root, None, Time { hour: 12, minute: 0, second: 5, ..t(2026, 11, 23) }, t(2026, 12, 20));
+    assert_eq!(run(&p, &input, Some(&same), &f).unwrap_err().code(), "crl_stale");
+    // Issued after the timestamp's genTime: extends (the seal's own /M, 12:00:00, is not the time).
+    let after = crl(&p.root, None, Time { hour: 12, minute: 0, second: 6, ..t(2026, 11, 23) }, t(2026, 12, 20));
+    run(&p, &input, Some(&after), &f).expect("a CRL newer than the last signature timestamp extends");
+}
+
+#[test]
+fn without_a_signature_timestamp_the_signature_time_is_its_date() {
+    let p = pki();
+    let input = sealed_with(&p, None);
+    let f = fetcher(&p, true, false);
+    let before = crl(&p.root, None, Time { hour: 11, minute: 59, second: 0, ..t(2026, 11, 23) }, t(2026, 12, 20));
+    assert_eq!(run(&p, &input, Some(&before), &f).unwrap_err().code(), "crl_stale");
+    let after = crl(&p.root, None, Time { hour: 12, minute: 0, second: 1, ..t(2026, 11, 23) }, t(2026, 12, 20));
+    run(&p, &input, Some(&after), &f).expect("a CRL newer than the seal's /M extends");
 }
 
 #[test]

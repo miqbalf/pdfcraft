@@ -668,6 +668,11 @@ pub(super) fn validate_doc_timestamp(doc: &Document, bytes: &[u8], v: &Dict, inf
 /// The DER `/Contents` of every signature dictionary in the file (field signatures and
 /// document timestamps), for `/VRI` keys and evidence selection.
 pub(crate) fn signature_contents(doc: &Document) -> Vec<Vec<u8>> {
+    signature_values(doc).into_iter().map(|(contents, _)| contents).collect()
+}
+
+/// [`signature_contents`] with each signature dictionary's `/M` as written.
+pub(crate) fn signature_values(doc: &Document) -> Vec<(Vec<u8>, Option<String>)> {
     let mut out = Vec::new();
     let mut seen: HashSet<ObjRef> = HashSet::new();
     let mut add = |d: &Dict, r: Option<ObjRef>| {
@@ -681,7 +686,7 @@ pub(crate) fn signature_contents(doc: &Document) -> Vec<Vec<u8>> {
         // Hex strings decode to the DER when parsed; a literal string carries hex text.
         let der = if s.hex { Some(s.bytes.clone()) } else { unhex(&s.bytes) };
         if let Some(der) = der {
-            out.push(der);
+            out.push((der, text(doc, d, b"M")));
         }
     };
     for f in sig_fields(doc) {

@@ -165,6 +165,39 @@ pub fn signature_certificates(doc: &Document) -> Vec<crate::Certificate> {
     out
 }
 
+/// When one signature of a document was made, and the certificate that made it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureTime {
+    pub signer: crate::Certificate,
+    /// The generation time of the RFC 3161 token attached to the signature (its
+    /// signature-timestamp, the time a validator takes as the best signature time) when there is
+    /// one that parses, else the CMS signing-time attribute, else the signature dictionary's
+    /// `/M`. A document timestamp's time is its own token's generation time.
+    pub time: crate::Time,
+}
+
+/// Every signature (and document timestamp) of `doc` with its signer certificate and its time
+/// ([`SignatureTime`]). A signature that cannot be read, names no signer certificate it carries,
+/// or has no time at all is left out. The tokens are parsed and their own CMS signature checked,
+/// but their authority is not judged: this says when, not whether to trust it.
+pub fn signature_times(doc: &Document) -> Vec<SignatureTime> {
+    let mut out = Vec::new();
+    for (contents, m) in crate::pdf::signature_values(doc) {
+        let der = trim_padding(&contents);
+        let Ok(sd) = crate::cms::SignedData::parse(der) else { continue };
+        let Some(signer) = sd.signer_certificate().cloned() else { continue };
+        let own_token = (sd.signer.content_type.as_deref() == Some(crate::timestamp::TST_INFO))
+            .then(|| crate::timestamp::parse_token(der).ok().map(|t| t.gen_time))
+            .flatten();
+        let attached = sd.signer.timestamp_token.as_deref().and_then(|t| crate::timestamp::parse_token(t).ok()).map(|t| t.gen_time);
+        let time = own_token.or(attached).or(sd.signer.signing_time).or_else(|| m.as_deref().and_then(crate::Time::from_pdf));
+        if let Some(time) = time {
+            out.push(SignatureTime { signer, time });
+        }
+    }
+    out
+}
+
 /// The DER at the start of a zero-padded `/Contents`.
 fn trim_padding(contents: &[u8]) -> &[u8] {
     match crate::der::Tlv::parse(contents) {

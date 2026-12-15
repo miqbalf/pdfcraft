@@ -4,13 +4,24 @@
 //! follows it.
 //!
 //! The evidence: every certificate the signatures carry (the seal's chain, each timestamp
-//! token's chain, completed through the AIA "CA Issuers" address when a token lacks an issuer),
+//! token's chain, completed from the host's CA bundle or through the AIA "CA Issuers" address
+//! when a token lacks an issuer),
 //! and for every certificate but a root (self-signed, or a CA certificate whose issuer cannot be
 //! had, such as a cross-signed root), revocation data that was checked here first: the
 //! instance CA's CRL (given by the host) for certificates it issued, else the CRL from the
 //! certificate's distribution point, else an OCSP answer from its AIA responder. A revoked
 //! certificate refuses the extension; evidence that cannot be had or does not verify makes it
-//! fail with a code the host retries on. Nothing here opens a socket: [`Fetch`] is the caller's.
+//! fail with a code the host retries on. Nothing here opens a socket or reads a file: [`Fetch`]
+//! and the CA bundle ([`Ltv::issuers`]) are the caller's.
+//!
+//! A certificate's issuer is looked for among the certificates the signatures carry, then in the
+//! host's CA bundle (a root found there goes into the store, and the certificate it issued gets
+//! its revocation checked), then at its AIA "CA Issuers" address. Only a CA certificate whose
+//! issuer none of these has ends its chain unchecked.
+//!
+//! The instance CRL must also be newer than the last seal signature (its signature timestamp's
+//! genTime, else its `/M`): validators accept revocation data issued after the best signature
+//! time only. An older one fails with `crl_stale` (the host publishes a new CRL and retries).
 //!
 //! The final seal's lock (`/P 1`) permits exactly these revisions: the store and an invisible
 //! document timestamp ([`pdfcraft_sign::timestamp_document_in_field`]).
@@ -52,6 +63,10 @@ pub struct Ltv<'a> {
     /// revocation data.
     pub instance_crl: Option<&'a [u8]>,
     pub fetch: &'a dyn Fetch,
+    /// More certificates to find issuers among (the host's CA bundle, such as the operating
+    /// system's), after the certificates the signatures carry and before AIA "CA Issuers"
+    /// fetching. An issuer found here goes into the store; a self-signed one ends its chain.
+    pub issuers: &'a [Certificate],
     /// The archive timestamp's authority.
     pub tsa: &'a dyn TimestampAuthority,
     /// ISO 8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`: the time the evidence must be current at.
@@ -229,8 +244,16 @@ fn collect(start: Vec<Certificate>, id: &DigitalId, ltv: &Ltv<'_>, fetch: &Budge
         if cert.is_self_signed() || no_check(&cert) {
             continue;
         }
-        let issuer = match issuer_in(&cert, &pool) {
-            Some(issuer) => issuer.clone(),
+        // The host's CA bundle after the pool: a root the token does not carry (USERTrust RSA
+        // for Sectigo's cross-signed R46) is anchored there, goes into the store, and the
+        // certificate it issued gets its revocation checked like any other.
+        let known = issuer_in(&cert, &pool).cloned().or_else(|| {
+            let issuer = issuer_in(&cert, ltv.issuers)?.clone();
+            pool.push(issuer.clone());
+            Some(issuer)
+        });
+        let issuer = match known {
+            Some(issuer) => issuer,
             None => {
                 let mut found = None;
                 let mut unanswered = false;
@@ -312,6 +335,34 @@ fn collect(start: Vec<Certificate>, id: &DigitalId, ltv: &Ltv<'_>, fetch: &Budge
     Ok(ev)
 }
 
+/// ISO 8601 UTC, as in messages.
+fn iso(t: Time) -> String {
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// The instance CRL must have been issued after the last signature it vouches for: validators
+/// (the EU DSS among them) take revocation data only when it is newer than a signature's best
+/// signature time, so an older CRL leaves the file at B-T whatever the store holds. The
+/// signatures it vouches for are those whose signer certificate the instance root issued (the
+/// seal signatures); each one's time is its signature timestamp's genTime, else its signing
+/// time or `/M` ([`dss::signature_times`]). The CRL's thisUpdate must be strictly later than the
+/// latest of them.
+fn crl_is_fresh(cos: &pdfcraft_cos::Document, id: &DigitalId, ltv: &Ltv<'_>) -> Result<(), EsignError> {
+    let root = trust_root(id);
+    let last = dss::signature_times(cos)
+        .into_iter()
+        .filter(|s| s.signer.issuer.raw == root.subject.raw && s.signer.signed_by(&root.public_key))
+        .map(|s| s.time)
+        .max_by_key(|t| t.unix());
+    let Some(last) = last else { return Ok(()) };
+    let crl = ltv.instance_crl.ok_or(EsignError::CrlUnavailable)?;
+    let list = CertificateList::parse(crl).map_err(|_| EsignError::CrlUnavailable)?;
+    if list.this_update.unix() > last.unix() {
+        return Ok(());
+    }
+    Err(EsignError::CrlStale { this_update: iso(list.this_update), last_signature: iso(last) })
+}
+
 fn open_cos(bytes: &[u8]) -> Result<pdfcraft_cos::Document, EsignError> {
     pdfcraft_cos::Document::open(Arc::new(bytes.to_vec())).map_err(|_| EsignError::NotPdf("This file is not a PDF that can be read.".into()))
 }
@@ -330,6 +381,7 @@ pub fn extend(bytes: &[u8], id: &DigitalId, ltv: &Ltv<'_>) -> Result<Extended, E
         return Err(EsignError::Validation("This PDF has no signature to keep valid.".into()));
     }
     let first = collect(dss::signature_certificates(&cos), id, ltv, &fetch, now)?;
+    crl_is_fresh(&cos, id, ltv)?;
     let with_store = dss::embed(&cos, &first)?;
 
     // 2. The archive timestamp over the whole file.

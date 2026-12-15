@@ -47,6 +47,12 @@ pub enum EsignError {
     /// The inner text names the certificate and stays off the wire.
     #[error("Revocation data for a certificate could not be had. Try again later.")]
     RevocationUnavailable(String),
+    /// The instance CA's CRL was issued before (or at) the last seal signature's time, so a
+    /// validator would not take it as evidence for that signature (revocation data must be newer
+    /// than the best signature time): a CRL made after the signature has to be published first.
+    /// Both times are ISO 8601 UTC.
+    #[error("The instance CRL (thisUpdate {this_update}) is not newer than the last signature ({last_signature}).")]
+    CrlStale { this_update: String, last_signature: String },
     /// A certificate a signature relies on is revoked.
     #[error("A certificate this document relies on is revoked.")]
     Revoked,
@@ -71,6 +77,7 @@ impl EsignError {
             EsignError::NoField(_) => "no_field",
             EsignError::TsaUnavailable => "tsa_unavailable",
             EsignError::CrlUnavailable => "crl_unavailable",
+            EsignError::CrlStale { .. } => "crl_stale",
             EsignError::RevocationUnavailable(_) => "revocation_unavailable",
             EsignError::Revoked => "certificate_revoked",
             EsignError::Validation(_) | EsignError::Sign(_) | EsignError::Edit(_) => "validation_failed",

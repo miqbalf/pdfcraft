@@ -44,10 +44,10 @@ pub use signing::{
     timestamp_document_in_field,
 };
 pub use types::{Detail, Fill, Modification, Status, TrustStore, WORDINGS, Words, in_english, kind};
-pub(crate) use validate::signature_contents;
 pub use validate::validate;
 #[cfg(test)]
 use validate::{DssEvidence, MAX_DSS_BYTES, MAX_DSS_ENTRIES};
+pub(crate) use validate::{signature_contents, signature_values};
 
 #[cfg(test)]
 #[path = "pdf_discovery_tests.rs"]
