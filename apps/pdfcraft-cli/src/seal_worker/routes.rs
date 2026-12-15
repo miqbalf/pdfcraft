@@ -46,7 +46,7 @@ fn refused(e: &EsignError) -> Reply {
     let code = e.code();
     let status = match code {
         "bad_graphic" | "graphic_too_large" => 400,
-        "tsa_unavailable" | "crl_unavailable" | "revocation_unavailable" => 503,
+        "tsa_unavailable" | "crl_unavailable" | "crl_stale" | "revocation_unavailable" => 503,
         _ => 422,
     };
     // `Display` only: the `Debug` form of a signing error holds library text.
@@ -173,6 +173,7 @@ fn health(worker: &Worker) -> Reply {
         },
         "root_pem": key.root_pem,
         "crl": crl_health(worker, key),
+        "ca_bundle": worker.ca_bundle.len(),
     }))
 }
 
@@ -425,7 +426,11 @@ fn extend_with(
     let crl = worker.crl();
     let fetch = super::fetch::HttpFetch::new();
     let field = archive_field(rid);
-    esign::extend(bytes, &key.id, &esign::Ltv { instance_crl: crl.as_deref(), fetch: &fetch, tsa: authority, date, field: &field })
+    esign::extend(
+        bytes,
+        &key.id,
+        &esign::Ltv { instance_crl: crl.as_deref(), fetch: &fetch, issuers: &worker.ca_bundle, tsa: authority, date, field: &field },
+    )
 }
 
 fn seal_with(worker: &Worker, key: &Key, call: &SealCall) -> Reply {

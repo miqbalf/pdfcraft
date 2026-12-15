@@ -812,3 +812,145 @@ fn a_final_seal_whose_ltv_fails_still_completes_at_b_t() {
     let no_tsa = json!({ "pdf": b64(&pdf), "request_id": RID, "date": "2026-11-24T09:06:00Z" });
     assert_eq!(w.post("/v1/ltv", &no_tsa).json()["error"], "no_tsa");
 }
+
+/// ISO 8601 UTC for unix seconds.
+fn iso_at(secs: i64) -> String {
+    let t = pdfcraft_engine::sign::Time::from_unix(secs);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// A seal key of the test's own (root and seal certificate), written over `dir`'s `seal.p12`,
+/// so the test holds the root key that signs the instance CRL.
+struct OwnCa {
+    key: pdfcraft_engine::sign::PrivateKey,
+    name: pdfcraft_engine::sign::Name,
+}
+
+fn own_key(dir: &Path) -> OwnCa {
+    use pdfcraft_engine::sign::der;
+    use pdfcraft_engine::sign::{Certificate, DigitalId, Name, PrivateKey, Time};
+    let ext = |oid: &str, value: &[u8]| der::seq(&[&der::oid(oid), &der::boolean(true), &der::octets(value)]);
+    let validity = der::seq(&[&Time::from_unix(now() - 86_400).encode(), &Time::from_unix(now() + 10 * 365 * 86_400).encode()]);
+    let issue = |name: &Name, key: &PrivateKey, issuer: (&Name, &PrivateKey), serial: u8, exts: &[Vec<u8>]| {
+        let alg = issuer.1.preferred_digest();
+        let sig_alg = issuer.1.signature_algorithm(alg);
+        let refs: Vec<&[u8]> = exts.iter().map(Vec::as_slice).collect();
+        let tbs = der::seq(&[
+            &der::explicit(0, &der::int(2)),
+            &der::uint(&[serial]),
+            &sig_alg,
+            &issuer.0.raw,
+            &validity,
+            &name.raw,
+            &key.public_key().spki(),
+            &der::explicit(3, &der::seq(&refs)),
+        ]);
+        let sig = issuer.1.sign(alg, &tbs).expect("signs");
+        Certificate::parse(&der::seq(&[&tbs, &sig_alg, &der::bit_string(&sig)])).expect("a certificate")
+    };
+    let root_key = PrivateKey::generate_p256().expect("key");
+    let root_name = Name::build("Worker Test Instance Root", "", "Worker Tests", "", "ID");
+    let ca = [ext("2.5.29.19", &der::seq(&[&der::boolean(true)])), ext("2.5.29.15", &der::bit_string(&[0x06]))];
+    let root = issue(&root_name, &root_key, (&root_name, &root_key), 1, &ca);
+    let leaf_key = PrivateKey::generate_p256().expect("key");
+    let leaf_name = Name::build("Worker Test Seal", "", "Worker Tests", "", "ID");
+    let leaf_exts = [
+        ext("2.5.29.19", &der::seq(&[])),
+        ext("2.5.29.15", &der::bit_string(&[0xC0])),
+        der::seq(&[&der::oid("2.5.29.37"), &der::octets(&der::seq(&[&der::oid("1.3.6.1.5.5.7.3.36")]))]),
+    ];
+    let leaf = issue(&leaf_name, &leaf_key, (&root_name, &root_key), 2, &leaf_exts);
+    let id = DigitalId { key: leaf_key, certificate: leaf, chain: vec![root], friendly_name: None };
+    std::fs::write(dir.join("seal.p12"), pdfcraft_engine::sign::pkcs12::write(&id, "test").expect("p12")).expect("key");
+    OwnCa { key: root_key, name: root_name }
+}
+
+/// An empty CRL from `ca` issued at `this` until `next` (unix seconds).
+fn own_crl(ca: &OwnCa, this: i64, next: i64) -> Vec<u8> {
+    use pdfcraft_engine::sign::der;
+    use pdfcraft_engine::sign::{DigestAlg, Time};
+    let alg = ca.key.signature_algorithm(DigestAlg::Sha256);
+    let tbs = der::seq(&[&der::int(1), &alg, &ca.name.raw, &Time::from_unix(this).encode(), &Time::from_unix(next).encode()]);
+    let sig = ca.key.sign(DigestAlg::Sha256, &tbs).expect("signs");
+    der::seq(&[&tbs, &alg, &der::bit_string(&sig)])
+}
+
+#[test]
+fn an_instance_crl_older_than_the_seal_is_crl_stale_until_a_newer_one_is_published() {
+    let dir = workdir("crl-stale");
+    secrets(&dir, "test");
+    let ca = own_key(&dir);
+    let path = dir.join("root.crl");
+    // Current, but made before the seal (as the host's cron makes it ahead of time).
+    std::fs::write(&path, own_crl(&ca, now() - 2 * 86_400, now() + 30 * 86_400)).expect("crl");
+    let w = start_in(&dir, &["--insecure-dev-tsa", "--crl-file", path.to_str().expect("utf-8 path")]);
+    assert_eq!(w.get("/v1/health").json()["crl"]["status"], "good");
+    let tsa = Some("https://tsa.test/");
+    let base = prepared(&w);
+    let mut first = seal_body(&base, 1, false, tsa, json!({ "kind": "name" }));
+    first["date"] = json!(iso_at(now()));
+    let r = w.post("/v1/seal", &first);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let one = unb64(&r.json()["pdf"]);
+    let mut last = seal_body(&one, 2, true, tsa, json!({ "kind": "name" }));
+    last["date"] = json!(iso_at(now()));
+    last["final"]["date"] = json!(iso_at(now()));
+    last["final"]["ltv"] = json!(true);
+    let r = w.post("/v1/seal", &last);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let j = r.json();
+    assert_eq!(j["ltv"]["level"], "B-T");
+    assert_eq!(j["ltv"]["error"], "crl_stale", "{j}");
+    assert_eq!(j["sha256"], j["sealed_sha256"], "the sealed file is kept as it is");
+    assert!(w.stderr().contains("long-term validation not added (crl_stale: The instance CRL (thisUpdate"), "{}", w.stderr());
+    let pdf = unb64(&j["pdf"]);
+
+    let retry = |date: i64| json!({ "pdf": b64(&pdf), "request_id": RID, "tsa_url": "https://tsa.test/", "date": iso_at(date) });
+    let r = w.post("/v1/ltv", &retry(now()));
+    assert_eq!(r.status, 503, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["error"], "crl_stale");
+
+    // A CRL made after the seal: the retry extends.
+    let sealed_by = now();
+    std::fs::write(&path, own_crl(&ca, sealed_by + 2, sealed_by + 30 * 86_400)).expect("crl");
+    let r = w.post("/v1/ltv", &retry(sealed_by + 5));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["ltv"]["level"], "B-LTA");
+}
+
+/// Run the worker expecting it to stop at start; its stderr.
+fn fails_to_start(dir: &Path, extra: &[&str]) -> String {
+    let mut child = command(dir, extra).spawn().expect("starts");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            assert!(!status.success(), "the worker failed at start");
+            return std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the worker started: {}", std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_ca_bundle_that_cannot_be_read_or_holds_no_certificate_stops_the_worker() {
+    let dir = workdir("ca-bundle");
+    secrets(&dir, "test");
+    let missing = dir.join("missing.pem");
+    let log = fails_to_start(&dir, &["--ca-bundle", missing.to_str().expect("utf-8 path")]);
+    assert!(log.contains("--ca-bundle"), "{log}");
+    let empty = dir.join("empty.pem");
+    std::fs::write(&empty, "no certificates here\n").expect("file");
+    let log = fails_to_start(&dir, &["--ca-bundle", empty.to_str().expect("utf-8 path")]);
+    assert!(log.contains("--ca-bundle"), "{log}");
+
+    let bundle = dir.join("bundle.pem");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/sign/tests/data/ca.crt.pem"), &bundle).expect("copies");
+    let w = start_in(&dir, &["--ca-bundle", bundle.to_str().expect("utf-8 path")]);
+    assert_eq!(w.get("/v1/health").json()["ca_bundle"], 1);
+    assert!(w.stderr().contains("1 CA certificate(s) loaded from"), "{}", w.stderr());
+}

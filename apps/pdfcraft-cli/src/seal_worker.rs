@@ -9,6 +9,13 @@
 //! The key is loaded once at start and its password wiped after. A key that does not load leaves
 //! the server up: health says `ok: false` and every seal is refused with 503 `key_not_loaded`.
 //!
+//! Long-term validation (`final.ltv`, `POST /v1/ltv`) checks the seal certificate against the
+//! instance CRL from `--crl-file` (read again on every use), which must be newer than the last
+//! seal signature (else `crl_stale`, 503: the host publishes a new CRL and retries). Issuers a
+//! timestamp token does not carry are looked for in a CA bundle loaded once at start:
+//! `--ca-bundle PATH` (a PEM bundle; one that cannot be read or holds no certificate stops the
+//! worker), else `/etc/ssl/certs/ca-certificates.crt` when it is there, else none.
+//!
 //! The worker logs one line per call to stderr: method, endpoint, status, request id, digests
 //! and the certificate's fingerprint. Never document bytes, MACs, nonces or secrets.
 
@@ -64,6 +71,8 @@ pub(crate) struct Worker {
     pub allow_http_tsa: bool,
     /// `--crl-file`: the instance CA's CRL, read again on every use (the host replaces it).
     pub crl_file: Option<PathBuf>,
+    /// `--ca-bundle` (else the system bundle): issuers for the long-term validation chains.
+    pub ca_bundle: Vec<Certificate>,
     nonces: Mutex<auth::NonceCache>,
     seals: Mutex<auth::RateLimit>,
 }
@@ -108,11 +117,12 @@ struct Options {
     insecure_dev_tsa: bool,
     port_file: Option<PathBuf>,
     crl_file: Option<PathBuf>,
+    ca_bundle: Option<PathBuf>,
 }
 
 fn options(args: &[String]) -> Result<Options, CliError> {
     let (mut listen, mut key_file, mut key_password_file, mut secret_file, mut port_file) = (None, None, None, None, None);
-    let mut crl_file = None;
+    let (mut crl_file, mut ca_bundle) = (None, None);
     let (mut allow_readable_secrets, mut allow_http_tsa, mut insecure_dev_tsa) = (false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -124,6 +134,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
             "--secret-file" => secret_file = Some(PathBuf::from(value()?)),
             "--port-file" => port_file = Some(PathBuf::from(value()?)),
             "--crl-file" => crl_file = Some(PathBuf::from(value()?)),
+            "--ca-bundle" => ca_bundle = Some(PathBuf::from(value()?)),
             // Two development switches, one job each (N9): secret files group or others can read,
             // and http:// timestamp services. The instance and organisation come with each final
             // seal (ruling I1); the worker has none of its own.
@@ -144,6 +155,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
         insecure_dev_tsa,
         port_file,
         crl_file,
+        ca_bundle,
     })
 }
 
@@ -220,6 +232,70 @@ fn load_key(key_file: &Path, password_file: &Path) -> Result<Key, &'static str> 
     })
 }
 
+/// The CA bundle used when `--ca-bundle` is not given and this file exists (Debian, Ubuntu and
+/// Alpine keep the system's trusted roots here).
+const SYSTEM_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// The largest CA bundle taken.
+const MAX_CA_BUNDLE: u64 = 16 * 1024 * 1024;
+
+/// The certificates of a PEM bundle (or one DER certificate). A block that does not parse is
+/// skipped: one root this reader does not know must not cost the others.
+fn bundle_certificates(bytes: &[u8]) -> (Vec<Certificate>, usize) {
+    if bytes.first() == Some(&0x30) {
+        return pdfcraft_sign::x509::load_certificates(bytes).map_or((Vec::new(), 1), |c| (c, 0));
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let (mut out, mut skipped) = (Vec::new(), 0);
+    for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+        let Some((body, _)) = block.split_once("-----END CERTIFICATE-----") else {
+            skipped += 1;
+            continue;
+        };
+        let pem = format!("-----BEGIN CERTIFICATE-----{body}-----END CERTIFICATE-----\n");
+        match pdfcraft_sign::x509::load_certificates(pem.as_bytes()) {
+            Ok(certs) => out.extend(certs),
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// The CA bundle the long-term validation finds issuers in: `--ca-bundle` (which must be
+/// readable and hold a certificate), else [`SYSTEM_CA_BUNDLE`] when it is there, else none.
+/// Read once, at start, and logged in one line.
+fn load_ca_bundle(explicit: Option<&Path>) -> Result<Vec<Certificate>, CliError> {
+    use std::io::Read as _;
+    let read = |path: &Path| -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(MAX_CA_BUNDLE + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= MAX_CA_BUNDLE).then_some(bytes)
+    };
+    let (path, bytes) = match explicit {
+        Some(path) => {
+            let bytes = read(path)
+                .ok_or_else(|| CliError::from(format!("seal-worker: --ca-bundle {} cannot be read (or is larger than 16 MiB)", path.display())))?;
+            (path, bytes)
+        }
+        None => {
+            let path = Path::new(SYSTEM_CA_BUNDLE);
+            match path.exists().then(|| read(path)).flatten() {
+                Some(bytes) => (path, bytes),
+                None => {
+                    log(format_args!("no CA bundle (no --ca-bundle, and {SYSTEM_CA_BUNDLE} is not there or cannot be read)"));
+                    return Ok(Vec::new());
+                }
+            }
+        }
+    };
+    let (certs, skipped) = bundle_certificates(&bytes);
+    if certs.is_empty() && explicit.is_some() {
+        return Err(format!("seal-worker: --ca-bundle {} holds no certificate", path.display()).into());
+    }
+    let skipped = if skipped > 0 { format!(" ({skipped} that could not be read skipped)") } else { String::new() };
+    log(format_args!("{} CA certificate(s) loaded from {}{skipped}", certs.len(), path.display()));
+    Ok(certs)
+}
+
 /// `pdfcraft-cli seal-worker …`: load the key and secret, listen, and serve until killed.
 pub fn run(args: &[String]) -> Result<(), CliError> {
     let o = options(args)?;
@@ -262,6 +338,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if o.allow_http_tsa {
         log(format_args!("INSECURE: --allow-http-tsa: http:// timestamp services are taken"));
     }
+    let ca_bundle = load_ca_bundle(o.ca_bundle.as_deref())?;
     let listener = TcpListener::bind(&o.listen).map_err(|e| CliError::from(format!("seal-worker: cannot listen on {}: {e}", o.listen)))?;
     let addr = listener.local_addr().map_err(|e| CliError::from(format!("seal-worker: {e}")))?;
     if let Some(path) = &o.port_file {
@@ -278,6 +355,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         dev_tsa,
         allow_http_tsa: o.allow_http_tsa,
         crl_file: o.crl_file,
+        ca_bundle,
         nonces: Mutex::new(auth::NonceCache::default()),
         seals: Mutex::new(auth::RateLimit::new(MAX_SEALS, SEAL_WINDOW)),
     });
