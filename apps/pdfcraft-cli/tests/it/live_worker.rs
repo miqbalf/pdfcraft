@@ -23,7 +23,7 @@ use craft_collab::Replica;
 use craft_live::testing::{MemHub, MemRelay, ROOM};
 use craft_live::{Access, SERVICE_UID};
 use craft_live_worker::{Clock, DocumentService, Flow, LiveDocument, Nextcloud, Room, RoomFiles, Secret};
-use pdfcraft_engine::{DocId, Edit, NewAnnotation, NoteIcon, Session, Shape, Style};
+use pdfcraft_engine::{DocId, Edit, NewAnnotation, NoteIcon, ReviewState, Session, Shape, Style};
 use pdfcraft_live::{PdfDoc, PdfLive, RootName, Snapshot, Write, snapshot};
 use pdfcraft_organize::pagepack;
 use pdfcraft_organize::{PageId, page_by_id};
@@ -918,6 +918,67 @@ async fn run(room: &mut Room<MemHub, PdfService>, alice: &mut Editor, clock: &Te
         }
     }
     panic!("the room never got there");
+}
+
+/// The writes the fake Nextcloud has had; waits through the worker loop for one more than
+/// `before`, at most the quiet period plus 20 s, without any manual save.
+async fn next_write(room: &mut Room<MemHub, PdfService>, alice: &mut Editor, clock: &TestClock, nc: &Nc, before: usize, what: &str) -> Vec<u8> {
+    for _ in 0..(craft_live_worker::QUIET_MS / 1_000 + 20) {
+        step(room, alice, clock).await;
+        let s = nc.lock().unwrap();
+        if s.puts.len() > before {
+            return s.file.clone();
+        }
+    }
+    panic!("{what}: the worker never saved the change on its own");
+}
+
+/// Owner, 2026-12-16: a comment must be saved without a manual save. Every comment change (a
+/// note, a reply, an edit of its text, a status, a delete) lies in the `annots` root, which the
+/// worker's snapshot compares: the shared worker loop writes each one on its own, and the file it
+/// writes holds it.
+#[tokio::test]
+async fn every_comment_change_is_saved_by_the_worker_loop_without_a_manual_save() {
+    let bytes = base(1);
+    let (addr, nc) = fake_nextcloud(&bytes).await;
+    let secret = Secret::new("CRAFT_WORKER_SECRET", Some(&"w".repeat(64))).expect("secret");
+    let client = Nextcloud::new(&format!("http://{addr}"), Arc::new(secret)).expect("client");
+    let (_tx, rx) = tokio::sync::watch::channel(TOKEN.to_owned());
+    let files = RoomFiles::new(Arc::new(client), NC_ROOM.to_owned(), rx);
+    let relay = MemRelay::new();
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let svc = Arc::new(service_with(Arc::default()));
+    let mut room = Room::open_with(svc, relay.connect(SERVICE_UID, "Document service", true), files, clock.clone()).await.expect("room opens");
+    let mut alice = Editor::join(&relay, &format!("doc:{NC_ROOM}"), &bytes);
+    for _ in 0..8 {
+        step(&mut room, &mut alice, &clock).await;
+    }
+    let shown = |b: &[u8]| format!("{:?}", reopened(b).annots);
+
+    alice.apply(note(0, 40.0, "first note"));
+    let saved = next_write(&mut room, &mut alice, &clock, &nc, 0, "note").await;
+    assert!(shown(&saved).contains("first note"), "the note is in the file");
+
+    let n = nc.lock().unwrap().puts.len();
+    alice.apply(Edit::ReplyToAnnotation { page: 0, index: 0, text: "a reply".into(), author: "Bob".into() });
+    let saved = next_write(&mut room, &mut alice, &clock, &nc, n, "reply").await;
+    assert!(shown(&saved).contains("a reply"), "the reply is in the file");
+
+    let n = nc.lock().unwrap().puts.len();
+    alice.apply(Edit::SetAnnotationContents { page: 0, index: 0, text: "first note, edited".into() });
+    let saved = next_write(&mut room, &mut alice, &clock, &nc, n, "edit").await;
+    assert!(shown(&saved).contains("first note, edited"), "the edit is in the file");
+
+    let n = nc.lock().unwrap().puts.len();
+    alice.apply(Edit::SetAnnotationStatus { page: 0, index: 0, state: ReviewState::Completed, author: "Bob".into() });
+    let saved = next_write(&mut room, &mut alice, &clock, &nc, n, "status").await;
+    assert!(shown(&saved).contains("Completed"), "the status is in the file");
+
+    let n = nc.lock().unwrap().puts.len();
+    alice.apply(Edit::DeleteAnnotation { page: 0, index: 0 });
+    let saved = next_write(&mut room, &mut alice, &clock, &nc, n, "delete").await;
+    let left = reopened(&saved);
+    assert!(live_annots(&left).iter().all(|id| !format!("{:?}", left.annots.get(id)).contains("first note")), "the note is gone from the file");
 }
 
 // ---- whole-document steps (lane P1) -----------------------------------------------------------
