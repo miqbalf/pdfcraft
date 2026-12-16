@@ -1,6 +1,7 @@
 //! E-sign long-term validation (`pdfcraft_engine::esign::extend`): B-LT data and a B-LTA archive
 //! timestamp after the locking final seal, over a test PKI and a fake fetcher.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use pdfcraft_engine::esign::{
     AuditHeader, EsignError, Fetch, FinalSeal, Ltv, SignerSeal, SignerSlot, crl_state, extend, graphic_from_json, inspect_trusting, prepare, seal,
 };
 use pdfcraft_engine::sign::der::{self, tag};
-use pdfcraft_engine::sign::timestamp::{TimestampIssuance, TimestampSigner, parse_request, respond};
+use pdfcraft_engine::sign::timestamp::{TimestampIssuance, TimestampQuery, TimestampSigner, parse_request, parse_response, respond};
 use pdfcraft_engine::sign::{Certificate, DigestAlg, DigitalId, Name, PrivateKey, SignError, Time, TimestampAuthority};
 use pdfcraft_engine::{Edit, FieldValue, NewField, Session};
 use serde_json::json;
@@ -189,6 +190,11 @@ fn sealed_by(p: &Pki, tsa: &dyn TimestampAuthority) -> Vec<u8> {
 
 /// The same, timestamped by `tsa` when given (else B-B: the signatures' time is their `/M`).
 fn sealed_with(p: &Pki, tsa: Option<&dyn TimestampAuthority>) -> Vec<u8> {
+    sealed_from(p, &form(), tsa)
+}
+
+/// A one-signer request on `source` (the requester's file), signed and sealed by the test PKI.
+fn sealed_from(p: &Pki, source: &[u8], tsa: Option<&dyn TimestampAuthority>) -> Vec<u8> {
     let header = AuditHeader {
         request_id: RID,
         title: "Contract".into(),
@@ -199,7 +205,7 @@ fn sealed_with(p: &Pki, tsa: Option<&dyn TimestampAuthority>) -> Vec<u8> {
         organisation: "Test Org".into(),
     };
     let slot = SignerSlot { position: 1, uid: "dina@example.org".into(), display_name: "Dina Email".into(), placement: None };
-    let prepared = prepare(&form(), &header, &[slot], "2026-11-23T09:00:00Z").expect("prepares").bytes;
+    let prepared = prepare(source, &header, &[slot], "2026-11-23T09:00:00Z").expect("prepares").bytes;
     let graphic = graphic_from_json(&json!({ "kind": "name" }), "Dina Email").unwrap();
     let signer = SignerSeal {
         request_id: RID,
@@ -503,4 +509,100 @@ fn an_end_entity_tsa_certificate_without_a_findable_issuer_still_fails() {
     let input = sealed_by(&p, &tsa);
     let e = run_by(&p, &input, Some(&instance_crl(&p)), &f, &tsa).unwrap_err();
     assert_eq!(e.code(), "revocation_unavailable");
+}
+
+/// A fetcher that records every address it is asked for, then answers as `inner` does.
+struct Logged<'a> {
+    inner: &'a FakeFetch,
+    urls: RefCell<Vec<String>>,
+}
+
+impl<'a> Logged<'a> {
+    fn new(inner: &'a FakeFetch) -> Self {
+        Logged { inner, urls: RefCell::new(Vec::new()) }
+    }
+}
+
+impl Fetch for Logged<'_> {
+    fn get(&self, url: &str) -> Option<Vec<u8>> {
+        self.urls.borrow_mut().push(url.to_string());
+        self.inner.get(url)
+    }
+    fn ocsp(&self, url: &str, request: &[u8]) -> Option<Vec<u8>> {
+        self.urls.borrow_mut().push(url.to_string());
+        self.inner.ocsp(url, request)
+    }
+}
+
+#[test]
+fn a_stale_instance_crl_fails_before_anything_is_fetched() {
+    let p = pki();
+    let input = sealed(&p);
+    let f = fetcher(&p, true, false);
+    let logged = Logged::new(&f);
+    let tsa = TestTsa(&p.tsa, &[]);
+    let before = crl(&p.root, None, t(2026, 11, 20), t(2026, 12, 20));
+    let ltv = Ltv { instance_crl: Some(&before), fetch: &logged, issuers: &[], tsa: &tsa, date: LTV_AT, field: ARCHIVE };
+    assert_eq!(extend(&input, &p.seal, &ltv).unwrap_err().code(), "crl_stale");
+    assert!(logged.urls.borrow().is_empty(), "a CRL that cannot pass costs no fetch: {:?}", logged.urls.borrow());
+    // No CRL at all: the same, before any fetch.
+    let ltv = Ltv { instance_crl: None, ..ltv };
+    assert_eq!(extend(&input, &p.seal, &ltv).unwrap_err().code(), "crl_unavailable");
+    assert!(logged.urls.borrow().is_empty(), "{:?}", logged.urls.borrow());
+}
+
+/// Addresses inside the host's network that a requester's certificate names.
+const PLANTED_URLS: [&str; 3] = ["http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:6379/crl", "http://10.0.0.1/ocsp"];
+
+/// The requester's file with an RFC 3161 signature dictionary that no field holds and that has
+/// no /ByteRange, whose token's certificate names [`PLANTED_URLS`].
+fn planted_form() -> Vec<u8> {
+    let absent = issue("Planted CA", 50, None, &ca_exts());
+    let exts = vec![
+        ext("2.5.29.37", true, &der::seq(&[&der::oid("1.3.6.1.5.5.7.3.8")])),
+        crl_dp(PLANTED_URLS[1]),
+        ext(
+            "1.3.6.1.5.5.7.1.1",
+            false,
+            &der::seq(&[
+                &der::seq(&[&der::oid("1.3.6.1.5.5.7.48.1"), &uri(PLANTED_URLS[2])]),
+                &der::seq(&[&der::oid("1.3.6.1.5.5.7.48.2"), &uri(PLANTED_URLS[0])]),
+            ]),
+        ),
+    ];
+    let planted = issue("Planted signer", 51, Some(&absent), &exts);
+    let q = TimestampQuery { digest: DigestAlg::Sha256, imprint: vec![7; 32], policy: None, nonce: None, certificate_request: true };
+    let reply = respond(
+        TimestampSigner { key: &planted.key, certificate: &planted.cert, chain: &[], digest: DigestAlg::Sha256 },
+        TimestampIssuance { query: &q, policy: "1.2.3.4", generation_time: Time { hour: 11, ..t(2026, 11, 23) }, serial: 1 },
+    )
+    .expect("token");
+    let token = parse_response(&reply, &q).expect("parses").raw;
+    let mut doc = pdfcraft_cos::Document::open(Arc::new(form())).expect("opens");
+    let mut d = pdfcraft_cos::Dict::new();
+    d.set(b"Type".to_vec(), Object::name("DocTimeStamp"));
+    d.set(b"SubFilter".to_vec(), Object::name("ETSI.RFC3161"));
+    d.set(b"Contents".to_vec(), Object::String(pdfcraft_cos::PdfString { bytes: token, hex: true }));
+    let r = doc.add(Object::Dict(d));
+    let root = doc.root().expect("catalog");
+    doc.update_dict(root, |c| c.set(b"Planted".to_vec(), Object::Ref(r))).expect("links");
+    pdfcraft_cos::write_incremental(&doc, &pdfcraft_cos::SaveOptions::default()).expect("saves")
+}
+
+#[test]
+fn a_planted_signature_dictionary_is_not_collected_and_its_addresses_are_never_fetched() {
+    let p = pki();
+    let tsa = TestTsa(&p.tsa, &[]);
+    let input = sealed_from(&p, &planted_form(), Some(&tsa));
+    let f = fetcher(&p, true, false);
+    let logged = Logged::new(&f);
+    let icrl = instance_crl(&p);
+    let ltv = Ltv { instance_crl: Some(&icrl), fetch: &logged, issuers: &[], tsa: &tsa, date: LTV_AT, field: ARCHIVE };
+    let out = extend(&input, &p.seal, &ltv).expect("extends the instance's own signatures");
+    for url in logged.urls.borrow().iter() {
+        assert!(!PLANTED_URLS.contains(&url.as_str()), "fetched a planted address: {url}");
+    }
+    assert!(logged.urls.borrow().iter().any(|u| u == TSA_CRL_URL), "the instance's own evidence was fetched");
+    let s = store(&out.bytes);
+    assert!(s.certs.contains(&p.seal.certificate.raw) && s.certs.contains(&p.tsa.cert.raw));
 }

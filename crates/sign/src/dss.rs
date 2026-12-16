@@ -144,13 +144,29 @@ impl List {
 /// B-LT store needs revocation data for. Deduplicated by their DER; unreadable signatures add
 /// nothing.
 pub fn signature_certificates(doc: &Document) -> Vec<crate::Certificate> {
+    certificates_in(crate::pdf::signature_contents(doc))
+}
+
+/// [`signature_certificates`] for the signature fields named in `fields` only: each must be a field
+/// of the form whose value has a `/ByteRange`. A signature dictionary no field holds is never
+/// read, so a caller that names the signatures it made takes no certificate a file planted.
+pub fn signature_certificates_of(doc: &Document, fields: &[&str]) -> Vec<crate::Certificate> {
+    certificates_in(named(doc, fields).map(|(contents, _)| contents))
+}
+
+/// The `/Contents` and `/M` of the signature fields of `doc` named in `fields`.
+fn named<'a>(doc: &Document, fields: &'a [&str]) -> impl Iterator<Item = (Vec<u8>, Option<String>)> + 'a {
+    crate::pdf::field_signature_values(doc).into_iter().filter(|(name, _, _)| fields.contains(&name.as_str())).map(|(_, contents, m)| (contents, m))
+}
+
+fn certificates_in(contents: impl IntoIterator<Item = Vec<u8>>) -> Vec<crate::Certificate> {
     let mut out: Vec<crate::Certificate> = Vec::new();
     let mut add = |c: crate::Certificate| {
         if !out.iter().any(|o| o.raw == c.raw) {
             out.push(c);
         }
     };
-    for contents in crate::pdf::signature_contents(doc) {
+    for contents in contents {
         // /Contents is zero-padded after the DER.
         let Ok(sd) = crate::cms::SignedData::parse(trim_padding(&contents)) else { continue };
         for c in sd.certificates {
@@ -181,8 +197,18 @@ pub struct SignatureTime {
 /// or has no time at all is left out. The tokens are parsed and their own CMS signature checked,
 /// but their authority is not judged: this says when, not whether to trust it.
 pub fn signature_times(doc: &Document) -> Vec<SignatureTime> {
+    times_in(crate::pdf::signature_values(doc))
+}
+
+/// [`signature_times`] for the signature fields named in `fields` only, as
+/// [`signature_certificates_of`] selects them.
+pub fn signature_times_of(doc: &Document, fields: &[&str]) -> Vec<SignatureTime> {
+    times_in(named(doc, fields))
+}
+
+fn times_in(values: impl IntoIterator<Item = (Vec<u8>, Option<String>)>) -> Vec<SignatureTime> {
     let mut out = Vec::new();
-    for (contents, m) in crate::pdf::signature_values(doc) {
+    for (contents, m) in values {
         let der = trim_padding(&contents);
         let Ok(sd) = crate::cms::SignedData::parse(der) else { continue };
         let Some(signer) = sd.signer_certificate().cloned() else { continue };

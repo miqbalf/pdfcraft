@@ -3,7 +3,12 @@
 //! archive document timestamp covers the whole file, and the timestamp's own validation data
 //! follows it.
 //!
-//! The evidence: every certificate the signatures carry (the seal's chain, each timestamp
+//! The evidence is collected for the signatures this instance made only ([`own_fields`]): the
+//! seals whose signer chains to the seal's root, their timestamp tokens, and the archive
+//! timestamp. A signature dictionary the requester's file brought along is never read, so no
+//! address it names is fetched.
+//!
+//! The evidence: every certificate those signatures carry (the seal's chain, each timestamp
 //! token's chain, completed from the host's CA bundle or through the AIA "CA Issuers" address
 //! when a token lacks an issuer),
 //! and for every certificate but a root (self-signed, or a CA certificate whose issuer cannot be
@@ -345,11 +350,25 @@ fn iso(t: Time) -> String {
 /// signature time, so an older CRL leaves the file at B-T whatever the store holds. The
 /// signatures it vouches for are those whose signer certificate the instance root issued (the
 /// seal signatures); each one's time is its signature timestamp's genTime, else its signing
-/// time or `/M` ([`dss::signature_times`]). The CRL's thisUpdate must be strictly later than the
+/// time or `/M` ([`dss::signature_times_of`], over [`own_fields`]). The CRL's thisUpdate must be strictly later than the
 /// latest of them.
-fn crl_is_fresh(cos: &pdfcraft_cos::Document, id: &DigitalId, ltv: &Ltv<'_>) -> Result<(), EsignError> {
+///
+/// Checked before anything is fetched, with the instance CRL's own verdict on the seal
+/// certificate first (when the root issued it): a CRL that is not the root's, is outside its
+/// window or revokes the seal fails as it would in [`collect`], and one that is only older than
+/// the seal fails `crl_stale`, so neither costs a fetch.
+fn crl_is_fresh(cos: &pdfcraft_cos::Document, own: &[&str], id: &DigitalId, ltv: &Ltv<'_>, now: Time) -> Result<(), EsignError> {
     let root = trust_root(id);
-    let last = dss::signature_times(cos)
+    if id.certificate.raw != root.raw && id.certificate.issuer.raw == root.subject.raw && id.certificate.signed_by(&root.public_key) {
+        let crl = ltv.instance_crl.ok_or(EsignError::CrlUnavailable)?;
+        let list = CertificateList::parse(crl).map_err(|_| EsignError::CrlUnavailable)?;
+        match crl_check(&list, &id.certificate, &root, now) {
+            RevocationStatus::Good => {}
+            RevocationStatus::Revoked { .. } => return Err(EsignError::Revoked),
+            RevocationStatus::Unknown => return Err(EsignError::CrlUnavailable),
+        }
+    }
+    let last = dss::signature_times_of(cos, own)
         .into_iter()
         .filter(|s| s.signer.issuer.raw == root.subject.raw && s.signer.signed_by(&root.public_key))
         .map(|s| s.time)
@@ -375,13 +394,17 @@ pub fn extend(bytes: &[u8], id: &DigitalId, ltv: &Ltv<'_>) -> Result<Extended, E
     let now = Time::from_unix(now_secs);
     let fetch = Budgeted { inner: ltv.fetch, left: Cell::new(MAX_FETCHES), seen: RefCell::new(HashMap::new()) };
 
-    // 1. The store for the signatures there are.
+    // 1. The store for the signatures this instance made. The instance CRL is checked first: a
+    // stale one fails the extension whatever the fetches bring, so it costs none.
     let cos = open_cos(bytes)?;
-    if dss::signature_certificates(&cos).is_empty() {
+    let own = own_fields(bytes, now_secs, id, None)?;
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    let start = dss::signature_certificates_of(&cos, &own);
+    if start.is_empty() {
         return Err(EsignError::Validation("This PDF has no signature to keep valid.".into()));
     }
-    let first = collect(dss::signature_certificates(&cos), id, ltv, &fetch, now)?;
-    crl_is_fresh(&cos, id, ltv)?;
+    crl_is_fresh(&cos, &own, id, ltv, now)?;
+    let first = collect(start, id, ltv, &fetch, now)?;
     let with_store = dss::embed(&cos, &first)?;
 
     // 2. The archive timestamp over the whole file.
@@ -393,7 +416,9 @@ pub fn extend(bytes: &[u8], id: &DigitalId, ltv: &Ltv<'_>) -> Result<Extended, E
 
     // 3. The timestamp's own validation data (and a VRI entry for it).
     let cos = open_cos(&stamped)?;
-    let second = collect(dss::signature_certificates(&cos), id, ltv, &fetch, now)?;
+    let own = own_fields(&stamped, now_secs, id, Some(ltv.field))?;
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    let second = collect(dss::signature_certificates_of(&cos, &own), id, ltv, &fetch, now)?;
     let out = dss::embed(&cos, &second)?;
 
     checked(&out, now_secs, id, ltv.field)?;
@@ -402,6 +427,30 @@ pub fn extend(bytes: &[u8], id: &DigitalId, ltv: &Ltv<'_>) -> Result<Extended, E
     }
     let (certs, crls, ocsps) = (second.certs.len(), second.crls.len(), second.ocsps.len());
     Ok(Extended { sha256: sha256_hex(&out), bytes: out, certs, crls, ocsps })
+}
+
+/// The signature fields of `bytes` whose evidence the extension collects: the signatures this
+/// instance made (signed field signatures that verify, whose signer certificate chains to the
+/// seal's root through the seal's own chain) and, when given, the archive timestamp's field
+/// (a signed document timestamp that does not fail). Every other signature dictionary, a planted
+/// one that no field holds or that signs no bytes included, is ignored: the addresses in its
+/// certificates are the requester's, and the worker must not fetch them.
+fn own_fields(bytes: &[u8], now: i64, id: &DigitalId, archive: Option<&str>) -> Result<Vec<String>, EsignError> {
+    let failed = || EsignError::Validation("This PDF has no signature to keep valid.".into());
+    let root = trust_root(id);
+    let pool: Vec<Certificate> = id.chain.iter().cloned().chain([root.clone()]).collect();
+    let ours = |c: &Certificate| c.raw == root.raw || pdfcraft_sign::x509::build_chain(c, &pool, None).iter().any(|x| x.raw == root.raw);
+    let mut session = session_at(now);
+    session.set_trusted_certificates(vec![root.clone()]);
+    let doc_id = session.open("document.pdf", None, Arc::new(bytes.to_vec()), None).map_err(|_| failed())?;
+    let doc = session.get(doc_id).ok_or_else(failed)?;
+    Ok(doc
+        .signatures
+        .iter()
+        .filter(|s| s.signed && !matches!(s.status, Status::Invalid))
+        .filter(|s| if s.doc_timestamp { archive == Some(s.field.as_str()) } else { s.certificate.as_ref().is_some_and(ours) })
+        .map(|s| s.field.clone())
+        .collect())
 }
 
 /// Every signature the seal's root vouches for stays valid, the archive timestamp is there and

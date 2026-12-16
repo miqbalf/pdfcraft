@@ -47,7 +47,7 @@ pub use types::{Detail, Fill, Modification, Status, TrustStore, WORDINGS, Words,
 pub use validate::validate;
 #[cfg(test)]
 use validate::{DssEvidence, MAX_DSS_BYTES, MAX_DSS_ENTRIES};
-pub(crate) use validate::{signature_contents, signature_values};
+pub(crate) use validate::{field_signature_values, signature_contents, signature_values};
 
 #[cfg(test)]
 #[path = "pdf_discovery_tests.rs"]

@@ -681,11 +681,7 @@ pub(crate) fn signature_values(doc: &Document) -> Vec<(Vec<u8>, Option<String>)>
         {
             return;
         }
-        let contents = d.get(b"Contents").map(|c| doc.resolve(c));
-        let Some(s) = contents.as_deref().and_then(Object::as_string) else { return };
-        // Hex strings decode to the DER when parsed; a literal string carries hex text.
-        let der = if s.hex { Some(s.bytes.clone()) } else { unhex(&s.bytes) };
-        if let Some(der) = der {
+        if let Some(der) = der_contents(doc, d) {
             out.push((der, text(doc, d, b"M")));
         }
     };
@@ -701,6 +697,35 @@ pub(crate) fn signature_values(doc: &Document) -> Vec<(Vec<u8>, Option<String>)>
         let Some(d) = o.as_dict() else { continue };
         if is_doc_timestamp(d) {
             add(d, Some(r));
+        }
+    }
+    out
+}
+
+/// The DER `/Contents` of signature dictionary `d`. Hex strings decode to the DER when parsed; a
+/// literal string carries hex text.
+fn der_contents(doc: &Document, d: &Dict) -> Option<Vec<u8>> {
+    let contents = d.get(b"Contents").map(|c| doc.resolve(c));
+    let s = contents.as_deref().and_then(Object::as_string)?;
+    if s.hex { Some(s.bytes.clone()) } else { unhex(&s.bytes) }
+}
+
+/// Each signature field of the form whose value has a `/ByteRange`: its fully qualified name, its
+/// value's DER `/Contents` and its `/M` as written. Unlike [`signature_values`], a signature
+/// dictionary no field holds (one only found by scanning the file's objects) is not listed, nor
+/// is a value that signs no bytes: what a caller selects by field name is a signature the form
+/// shows.
+pub(crate) fn field_signature_values(doc: &Document) -> Vec<(String, Vec<u8>, Option<String>)> {
+    let mut out = Vec::new();
+    for f in sig_fields(doc) {
+        let Some(v) = f.dict.get(b"V") else { continue };
+        let d = doc.resolve(v);
+        let Some(d) = d.as_dict() else { continue };
+        if d.get(b"ByteRange").is_none() {
+            continue;
+        }
+        if let Some(der) = der_contents(doc, d) {
+            out.push((f.name.clone(), der, text(doc, d, b"M")));
         }
     }
     out
