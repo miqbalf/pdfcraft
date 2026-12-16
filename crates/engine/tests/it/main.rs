@@ -7,6 +7,7 @@ mod support {
 mod dingbat_check_box;
 mod document_fonts;
 mod esign_graphic;
+mod esign_ltv;
 mod esign_prepare;
 mod esign_seal;
 mod form_rotation;

@@ -6,12 +6,14 @@
 mod audit_page;
 mod graphic;
 mod inspect;
+mod ltv;
 mod prepare;
 mod seal;
 
 pub use audit_page::audit_document;
 pub use graphic::{MAX_PNG_BYTES, MAX_PNG_SIDE, MAX_STROKE_POINTS, MAX_STROKES, MAX_TYPED_CHARS, graphic_from_json, graphic_to_json};
 pub use inspect::{Inspection, SignatureSummary, inspect, inspect_trusting};
+pub use ltv::{CrlState, Extended, Fetch, Ltv, MAX_FETCHES, crl_state, extend, has_archive_timestamp};
 pub use prepare::{AuditHeader, MAX_SIGNERS, Placement, Prepared, SignerSlot, completed_field, prepare, row_field, seal_field, signer_field};
 pub use seal::{FinalSeal, Sealed, SignerSeal, seal, trust_root};
 
@@ -37,6 +39,23 @@ pub enum EsignError {
     /// the same call may succeed later.
     #[error("The timestamp service did not answer; nothing was signed. Try again.")]
     TsaUnavailable,
+    /// The instance CA's CRL is missing, not the root's, or out of date: the long-term
+    /// validation data cannot be completed until a current one is published.
+    #[error("The instance certificate authority's revocation list is missing or out of date.")]
+    CrlUnavailable,
+    /// Revocation data for a certificate in a chain could not be fetched or did not verify.
+    /// The inner text names the certificate and stays off the wire.
+    #[error("Revocation data for a certificate could not be had. Try again later.")]
+    RevocationUnavailable(String),
+    /// The instance CA's CRL was issued before (or at) the last seal signature's time, so a
+    /// validator would not take it as evidence for that signature (revocation data must be newer
+    /// than the best signature time): a CRL made after the signature has to be published first.
+    /// Both times are ISO 8601 UTC.
+    #[error("The instance CRL (thisUpdate {this_update}) is not newer than the last signature ({last_signature}).")]
+    CrlStale { this_update: String, last_signature: String },
+    /// A certificate a signature relies on is revoked.
+    #[error("A certificate this document relies on is revoked.")]
+    Revoked,
     // A fixed sentence: the inner text can hold paths or library detail, so it stays off the wire.
     #[error("The PDF could not be signed.")]
     Sign(#[from] pdfcraft_sign::SignError),
@@ -57,6 +76,10 @@ impl EsignError {
             EsignError::NotPdf(_) => "not_pdf",
             EsignError::NoField(_) => "no_field",
             EsignError::TsaUnavailable => "tsa_unavailable",
+            EsignError::CrlUnavailable => "crl_unavailable",
+            EsignError::CrlStale { .. } => "crl_stale",
+            EsignError::RevocationUnavailable(_) => "revocation_unavailable",
+            EsignError::Revoked => "certificate_revoked",
             EsignError::Validation(_) | EsignError::Sign(_) | EsignError::Edit(_) => "validation_failed",
         }
     }

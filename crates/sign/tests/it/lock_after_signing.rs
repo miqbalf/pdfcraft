@@ -190,6 +190,26 @@ fn lock_p1_allows_a_later_document_timestamp_and_dss() {
     assert_eq!(s.locks_document, Some(1));
 }
 
+/// The PAdES B-LTA sequence after a P=1 lock: a store, an archive timestamp in its own invisible
+/// field, then the store again with the timestamp's evidence. The second store must not leave the
+/// first one behind as a stray object, which the lock would judge a form change.
+#[test]
+fn lock_p1_allows_a_store_an_archive_timestamp_field_and_a_second_store() {
+    let id = id();
+    let sealed = sign(&form(), Some("Seal"), Some(FieldLock::whole_document()));
+    let tsa = TestTsa { id: tsa_id(), time: Time { year: 2026, month: 11, day: 23, hour: 13, minute: 0, second: 0 } };
+    let trust = TrustStore { certs: vec![id.certificate.clone(), tsa.id.certificate.clone()] };
+    let first = dss::embed(&open(&sealed), &Evidence { certs: vec![id.certificate.raw.clone()], ocsps: Vec::new(), crls: Vec::new() }).unwrap();
+    let stamped = pdfcraft_sign::timestamp_document_in_field(&open(&first), &tsa, "D:20261123130000Z", "Archive").unwrap();
+    let second = dss::embed(&open(&stamped), &Evidence { certs: vec![tsa.id.certificate.raw.clone()], ocsps: Vec::new(), crls: Vec::new() }).unwrap();
+    assert!(second.starts_with(&stamped));
+    let s = info(&second, &trust, "Seal");
+    assert!(matches!(s.modification, Modification::Allowed(_)), "{:?}", s.modification);
+    assert_eq!(s.status, Status::Valid, "{:?}", s.details);
+    let all = signatures(&open(&second), &second, &trust);
+    assert!(all.iter().any(|s| s.field == "Archive" && s.doc_timestamp), "the archive timestamp is listed under its field");
+}
+
 #[test]
 fn earlier_unlocked_approvals_stay_valid_after_a_locked_seal() {
     let one = sign(&form(), Some("S1"), None);

@@ -97,7 +97,14 @@ pdfcraft-cli run    --script steps.json [--root DIR] [--report]
 pdfcraft-cli ui     --control FILE <method> [key=value …] [--out shot.png]
                                                            drive a running app started with --control FILE
 pdfcraft-cli seal-worker --listen 0.0.0.0:9560 --key-file seal.p12 --key-password-file PW_FILE --secret-file HMAC_FILE
-                      [--allow-readable-secrets] [--allow-http-tsa] [--insecure-dev-tsa] [--port-file PATH]
+                      [--crl-file PATH] [--ca-bundle PATH] [--allow-readable-secrets] [--allow-http-tsa]
+                      [--allow-private-fetch] [--insecure-dev-tsa] [--port-file PATH]
+                                                           --crl-file: the instance CA's CRL (re-read on each use; must be newer
+                                                           than the last seal for B-LT, else crl_stale); --ca-bundle: PEM issuers
+                                                           for the LTV chains (default /etc/ssl/certs/ca-certificates.crt if present)
+                                                           LTV fetches never follow redirects or reach private, loopback or
+                                                           link-local addresses; --allow-private-fetch lifts the address check
+                                                           (tests and closed networks only)
                                                            e-sign sealing service (HTTP, HMAC-authenticated); see seal_worker.rs
 pdfcraft-cli live-worker --listen 0.0.0.0:9558 --relay URL --nextcloud URL [--insecure-dev]
                                                            live co-editing document service for the Craft Office Nextcloud app:

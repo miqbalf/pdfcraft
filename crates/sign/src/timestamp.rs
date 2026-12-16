@@ -11,7 +11,7 @@ use crate::keys::{DigestAlg, PrivateKey};
 use crate::x509::Certificate;
 use crate::{SignError, Time};
 
-const TST_INFO: &str = "1.2.840.113549.1.9.16.1.4";
+pub(crate) const TST_INFO: &str = "1.2.840.113549.1.9.16.1.4";
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const MAX_TOKEN: usize = 2 * 1024 * 1024;
 #[cfg(test)]
