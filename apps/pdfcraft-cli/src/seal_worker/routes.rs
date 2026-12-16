@@ -424,7 +424,7 @@ fn extend_with(
     authority: &dyn pdfcraft_sign::TimestampAuthority,
 ) -> Result<esign::Extended, EsignError> {
     let crl = worker.crl();
-    let fetch = super::fetch::HttpFetch::new();
+    let fetch = super::fetch::HttpFetch::new(worker.allow_private_fetch);
     let field = archive_field(rid);
     esign::extend(
         bytes,

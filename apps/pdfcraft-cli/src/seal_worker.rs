@@ -69,6 +69,9 @@ pub(crate) struct Worker {
     pub dev_tsa: Option<tsa::DevTsa>,
     /// `--allow-http-tsa`: http:// timestamp services are taken (development only).
     pub allow_http_tsa: bool,
+    /// `--allow-private-fetch`: long-term validation fetches may reach private and loopback
+    /// addresses (tests and closed networks only; see `fetch.rs`).
+    pub allow_private_fetch: bool,
     /// `--crl-file`: the instance CA's CRL, read again on every use (the host replaces it).
     pub crl_file: Option<PathBuf>,
     /// `--ca-bundle` (else the system bundle): issuers for the long-term validation chains.
@@ -114,6 +117,7 @@ struct Options {
     secret_file: PathBuf,
     allow_readable_secrets: bool,
     allow_http_tsa: bool,
+    allow_private_fetch: bool,
     insecure_dev_tsa: bool,
     port_file: Option<PathBuf>,
     crl_file: Option<PathBuf>,
@@ -124,6 +128,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
     let (mut listen, mut key_file, mut key_password_file, mut secret_file, mut port_file) = (None, None, None, None, None);
     let (mut crl_file, mut ca_bundle) = (None, None);
     let (mut allow_readable_secrets, mut allow_http_tsa, mut insecure_dev_tsa) = (false, false, false);
+    let mut allow_private_fetch = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| CliError::from(format!("seal-worker: {a} needs a value")));
@@ -140,6 +145,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
             // seal (ruling I1); the worker has none of its own.
             "--allow-readable-secrets" => allow_readable_secrets = true,
             "--allow-http-tsa" => allow_http_tsa = true,
+            "--allow-private-fetch" => allow_private_fetch = true,
             "--insecure-dev-tsa" => insecure_dev_tsa = true,
             other => return Err(format!("seal-worker: unknown option '{other}'; see pdfcraft-cli --help").into()),
         }
@@ -152,6 +158,7 @@ fn options(args: &[String]) -> Result<Options, CliError> {
         secret_file: need(secret_file, "--secret-file")?,
         allow_readable_secrets,
         allow_http_tsa,
+        allow_private_fetch,
         insecure_dev_tsa,
         port_file,
         crl_file,
@@ -338,6 +345,9 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     if o.allow_http_tsa {
         log(format_args!("INSECURE: --allow-http-tsa: http:// timestamp services are taken"));
     }
+    if o.allow_private_fetch {
+        log(format_args!("INSECURE: --allow-private-fetch: long-term validation fetches may reach private and loopback addresses"));
+    }
     let ca_bundle = load_ca_bundle(o.ca_bundle.as_deref())?;
     let listener = TcpListener::bind(&o.listen).map_err(|e| CliError::from(format!("seal-worker: cannot listen on {}: {e}", o.listen)))?;
     let addr = listener.local_addr().map_err(|e| CliError::from(format!("seal-worker: {e}")))?;
@@ -354,6 +364,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         key,
         dev_tsa,
         allow_http_tsa: o.allow_http_tsa,
+        allow_private_fetch: o.allow_private_fetch,
         crl_file: o.crl_file,
         ca_bundle,
         nonces: Mutex::new(auth::NonceCache::default()),
