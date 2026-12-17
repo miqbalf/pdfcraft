@@ -58,9 +58,45 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # With publish: true, refuse before any build when a udincraft-v<this version>-* release or tag
+  # already exists. The launcher offers an update only for a higher X.Y.Z (the date in the tag only
+  # breaks a tie), so a second release of the same version never reaches installed apps: bump the
+  # workspace version first. Without publish (and on the nightly dry run) it only prints the version.
+  version-guard:
+    name: New version check
+    if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: No udinCraft release of this version yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[/{p=($0=="[workspace.package]");next} p&&$1=="version"{gsub(/[" ]/,"",$3);print $3;exit}' Cargo.toml)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$ ]] || { echo "::error::no [workspace.package] version in Cargo.toml (got '$version')"; exit 1; }
+          echo "workspace version: $version (publish: $PUBLISH)"
+          [ "$PUBLISH" = true ] || exit 0
+          prefix="udincraft-v$version-"
+          # Both lookups must succeed: an API error fails the check, it never passes it.
+          releases="$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')"
+          tags="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$prefix" --jq '.[].ref | ltrimstr("refs/tags/")')"
+          found="$(printf '%s\n%s\n' "$releases" "$tags" | awk -v p="$prefix" 'index($0, p) == 1' | sort -u | paste -sd ' ' -)"
+          if [ -n "$found" ]; then
+            echo "::error::$version was already released ($found). Installed apps report $version and are only offered a higher version: bump the patch version in Cargo.toml (and Cargo.lock) before publishing."
+            exit 1
+          fi
+          echo "no udincraft-v$version-* release or tag yet"
+
   macos:
     name: macOS universal
     if: github.repository_owner == 'miqbalf' && github.event_name == 'workflow_dispatch'
+    needs: [version-guard]
     runs-on: macos-15-intel
     timeout-minutes: 180
     outputs:
@@ -132,6 +168,7 @@ jobs:
   linux:
     name: Linux x86_64
     if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    needs: [version-guard]
     # The oldest supported runner (glibc 2.35), so the binaries run on newer distros.
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -213,6 +250,7 @@ jobs:
   windows:
     name: Windows x86_64
     if: github.repository_owner == 'miqbalf' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    needs: [version-guard]
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
