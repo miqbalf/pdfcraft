@@ -182,6 +182,42 @@ fn a_relay_that_never_joins_falls_back_after_the_join_wait() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The relay refuses the first join because the room edits with another build (`schema`): the
+/// window must not fall back to the working copy (it would be edited next to the live room and
+/// uploaded), and must not join again with the launcher's next ticket. It stays on the room,
+/// read-only, and says to update.
+#[test]
+fn a_room_of_another_build_never_falls_back_and_stays_read_only() {
+    let dir = scratch("schema");
+    let relay = MemRelay::new();
+    let bytes = Arc::new(fixture(2));
+    let mut w = Window::open(&relay, &dir, &bytes);
+    relay.drop_link(&w.hub);
+    relay.refuse(
+        &w.hub,
+        craft_collab::REFUSED_SCHEMA,
+        "this file is being edited live by another app or version (pdfcraft/1_x9); reopen it once that session has ended",
+    );
+    relay.drop_link_after_read(&w.hub);
+    assert_eq!(w.frame(), Some(DeskEvent::NewerBuild));
+    w.clock.advance(desktop::JOIN_WITHIN + desktop::WATCH_EVERY);
+    for _ in 0..5 {
+        assert_eq!(w.frame(), None, "said once");
+    }
+    assert!(!desktop::fallback_path(&w.path).exists(), "the launcher is never told to upload the copy");
+    assert_eq!(w.desk.status(&w.live), DeskStatus::Ended(desktop::NEWER_BUILD_TEXT.to_owned()), "the status says what to do");
+    assert!(!w.live.editable(), "read-only");
+    assert!(w.desk.edits_held().is_none() || !w.live.editable());
+    // A fresh ticket from the launcher is not handed on: the window does not join again.
+    let sha = pdfcraft_live::schema::hex(&desktop::base_sha256(&bytes));
+    write_session(&w.path, "inst:7:1", "later.ticket", &sha, true);
+    w.clock.advance(desktop::WATCH_EVERY);
+    assert_eq!(w.frame(), None);
+    assert!(relay.tokens(&w.hub).is_empty(), "no reconnect with the new ticket");
+    assert!(!desktop::fallback_path(&w.path).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A page delete by page number from the desktop goes through the live tombstones and reaches
 /// the web peer (PC: hosts delete pages through `PdfLive`).
 #[test]

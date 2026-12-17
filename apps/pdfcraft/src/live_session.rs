@@ -193,6 +193,8 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
                 return LiveTick { keep: false, changed: true };
             }
             Some(DeskEvent::Restarted) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::RESTARTED_TEXT).to_owned()),
+            // The window stays on the room, read-only; its status line says the same.
+            Some(DeskEvent::NewerBuild) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::NEWER_BUILD_TEXT).to_owned()),
             Some(DeskEvent::NotSaving) => app.notify(pdfcraft_ui_egui::i18n::t(desktop::NOT_SAVING_TEXT).to_owned()),
             Some(DeskEvent::Renewed) | None => {}
         }
@@ -489,6 +491,38 @@ mod tests {
         let before = std::fs::read(&file).unwrap();
         assert!(app.save_active(pdfcraft_ui_egui::SaveTarget::InPlace));
         assert_eq!(std::fs::read(&file).unwrap(), before, "Save wrote the working copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The relay refuses the join because the room edits with another build: the window stays on
+    /// the room, read-only, never tells the launcher to upload, and Save writes no file.
+    #[test]
+    fn a_room_of_another_build_keeps_the_window_on_the_room_and_save_writes_nothing() {
+        use craft_live::testing::{MemRelay, ROOM};
+        let (dir, session, file) = setup("schema", 1, None);
+        let sf = desktop::read(Path::new(&session)).unwrap();
+        let relay = MemRelay::new();
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("Doc.pdf", Some(file.clone()), FORM.to_vec()).unwrap();
+        let doc = app.views[0].id;
+        let hub = relay.connect("ann", "Ann", true);
+        let live = PdfLive::start(hub.clone(), ROOM, &mut app.session, doc, "ann", pdfcraft_live::Access::Edit).unwrap();
+        let desk = Desk::new(Path::new(&session), &sf, Box::new(Monotonic::default()));
+        app.live_link = Some(Box::new(DesktopLive::new(live, desk, sf, None)));
+        relay.drop_link(&hub);
+        relay.refuse(&hub, craft_collab::REFUSED_SCHEMA, "this file is being edited live by another app or version (pdfcraft/1_x9)");
+        relay.drop_link_after_read(&hub);
+        for _ in 0..5 {
+            app.live_link_frame();
+        }
+        assert_eq!(reason(&session), None, "the launcher is never told to upload the copy");
+        let state = app.live_link.as_ref().expect("the window stays on the room").state();
+        assert_eq!(state["line"], desktop::NEWER_BUILD_TEXT, "the status line says what to do");
+        assert_eq!(state["editable"], false);
+        assert!(!app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }), "no edits");
+        let before = std::fs::read(&file).unwrap();
+        assert!(app.save_active(pdfcraft_ui_egui::SaveTarget::InPlace));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "Save wrote nothing over the working copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

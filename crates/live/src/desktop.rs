@@ -14,6 +14,9 @@
 //!
 //! When the window cannot go live it writes `<session file>.fallback` ([`write_fallback`])
 //! before the document shows, so the launcher takes the check-out flow and uploads the saves.
+//! Never when the relay refuses because the room edits with another build
+//! ([`craft_collab::REFUSED_SCHEMA`], [`DeskEvent::NewerBuild`]): others edit the file live right
+//! now, so the window stays on the room, read-only, joins no more, and says [`NEWER_BUILD_TEXT`].
 //!
 //! The ticket is never logged, and no `Debug` output here shows it.
 
@@ -51,9 +54,17 @@ pub const NO_BASE_HASH_TEXT: &str = "The live session gives no checksum for the 
 pub const BASE_CHANGED_TEXT: &str = "The file changed since the live session was opened.";
 /// Fallback reason: the relay refused the link before it ever joined.
 pub const RELAY_REFUSED_TEXT: &str = "The relay refused the live session.";
+/// Said, and kept as the status, when the relay refused the join because the room edits with
+/// another build ([`craft_collab::REFUSED_SCHEMA`]) ([`DeskEvent::NewerBuild`]).
+pub const NEWER_BUILD_TEXT: &str = "This file is being edited live with a newer version. Update udinCraft, then reopen the file.";
 /// Fallback reason: the relay did not join the link in time.
 pub const RELAY_UNREACHABLE_TEXT: &str = "The relay could not be reached.";
 /// Said when the window opened the file for one person; `{why}` ends with a stop.
+/// Whether the relay refused the link because the room edits with another build of PdfCraft.
+fn refused_by_another_build<H: Hub>(live: &PdfLive<H>) -> bool {
+    matches!(live.status(), LiveStatus::Refused(_)) && live.core().refused_code() == Some(craft_collab::REFUSED_SCHEMA)
+}
+
 /// The capabilities the desktop editor names in its join: it takes part in exclusive steps
 /// (pauses for another editor's, reads the step codes, listens for `room_caps`). An older relay
 /// ignores them.
@@ -526,6 +537,9 @@ pub enum DeskEvent {
     NotSaving,
     /// A fresh ticket went to the hub ([`Desk::ticket`]).
     Renewed,
+    /// The relay refused the join because the room edits with another build: the window stays on
+    /// the room, read-only, never falls back and never joins again ([`NEWER_BUILD_TEXT`]).
+    NewerBuild,
 }
 
 /// The window's live state, for its status bar.
@@ -582,8 +596,10 @@ pub struct Desk {
     next_check: Duration,
     /// The link was live once: from then on a drop reconnects and never falls back.
     joined: bool,
-    /// Fell back or restarted: nothing more to do.
+    /// Fell back, restarted, or refused by a room of another build: nothing more to do.
     over: bool,
+    /// The relay refused the join because the room edits with another build.
+    newer_build: bool,
     /// The room's newest save the window saw: its sequence and when.
     saved: Option<(u64, SystemTime)>,
 }
@@ -599,13 +615,33 @@ impl Desk {
     #[must_use]
     pub fn new(path: &Path, file: &SessionFile, clock: Box<dyn Clock>) -> Desk {
         let now = clock.now();
-        Desk { path: path.to_owned(), watch: Watch::new(path, file), clock, started: now, next_check: now, joined: false, over: false, saved: None }
+        Desk {
+            path: path.to_owned(),
+            watch: Watch::new(path, file),
+            clock,
+            started: now,
+            next_check: now,
+            joined: false,
+            over: false,
+            newer_build: false,
+            saved: None,
+        }
     }
 
     /// Once per `logic` pass (also while the window is covered), after the session's pump.
     pub fn tick<H: Hub>(&mut self, live: &mut PdfLive<H>, session: &mut Session) -> Option<DeskEvent> {
         if self.over {
             return None;
+        }
+        if refused_by_another_build(live) {
+            // As the web app does: the window stays on the room with editing off, and neither
+            // falls back to the copy (it would be edited next to the live room, and the launcher
+            // would upload it) nor joins again (a later ticket would only be refused, or start a
+            // new room from this window's older copy).
+            self.over = true;
+            self.newer_build = true;
+            log::warn!("pdfcraft-live: the room edits with another build; the document stays read-only");
+            return Some(DeskEvent::NewerBuild);
         }
         let now = self.clock.now();
         if !self.joined
@@ -669,7 +705,7 @@ impl Desk {
         self.joined
     }
 
-    /// Whether the session is over (fell back or restarted).
+    /// Whether the session is over (fell back, restarted, or refused by a room of another build).
     #[must_use]
     pub fn over(&self) -> bool {
         self.over
@@ -697,6 +733,7 @@ impl Desk {
             LiveStatus::Live { .. } => DeskStatus::Live { saved_at: self.saved.map(|(_, t)| t) },
             LiveStatus::Reconnecting => DeskStatus::Reconnecting,
             LiveStatus::ReadOnly => DeskStatus::ReadOnly,
+            LiveStatus::Refused(_) if self.newer_build => DeskStatus::Ended(NEWER_BUILD_TEXT.to_owned()),
             LiveStatus::Refused(why) | LiveStatus::Broken(why) => DeskStatus::Ended(why.clone()),
         }
     }

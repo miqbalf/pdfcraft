@@ -110,12 +110,13 @@ static LIVE_BUILD: &str = match option_env!("PDFCRAFT_LIVE_BUILD") {
 };
 
 /// The relay's schema string for this build: `pdfcraft/1_<build>`. The family stays `pdfcraft/1`
-/// although the `doc` root is new (lane P1): the relay admits every build of a family, so older
-/// editors and workers keep editing in a room with newer ones. Steps need the same full string in
-/// every editor, so they wait while an older build is in the room; a step that changes pages
-/// also writes those pages as content packages, which an older build installs. `<build>` is the compile-time
-/// `PDFCRAFT_LIVE_BUILD` (ASCII letters and digits, at most 40), else the crate version, so a room
-/// never mixes builds.
+/// although the `doc` root is new (lane P1). The relay pins a room to the whole string of its
+/// first editor and refuses a join naming any other build, of this family too (collab-craft
+/// 1c47c42); with `COLLABCRAFT_LIVE_BUILDS` set it also refuses a build that is not on that list,
+/// even into an empty room. The refusal is code `schema` (its text starts "this page is out of
+/// date"): the web page and the desktop window then stay read-only and never join or fall back
+/// (`desktop::DeskEvent::NewerBuild`). `<build>` is the compile-time `PDFCRAFT_LIVE_BUILD` (ASCII
+/// letters and digits, at most 40), else the crate version, so a room never mixes builds.
 #[must_use]
 pub fn schema() -> String {
     let build: String = std::hint::black_box(LIVE_BUILD).chars().filter(char::is_ascii_alphanumeric).take(40).collect();
