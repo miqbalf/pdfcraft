@@ -220,7 +220,7 @@ impl PdfCraftApp {
             esign: Default::default(),
             opening_from_host: false,
             #[cfg(not(target_arch = "wasm32"))]
-            share_lookup: |_| craft_share::ShareRoute::None,
+            share_lookup: Box::new(|_| craft_share::ShareRoute::None),
             #[cfg(not(target_arch = "wasm32"))]
             desktop_shares: Default::default(),
             close_request: None,

@@ -105,7 +105,7 @@ fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> (Harness<'static, 
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
         *s.lock().unwrap() = Some(app.attach_control(&cc.egui_ctx));
-        app.share_lookup = synced_lookup;
+        app.share_lookup = Box::new(synced_lookup);
         setup(&mut app);
         app
     });
@@ -360,7 +360,7 @@ fn counted_lookup(path: &Path) -> ShareRoute {
 fn the_desktop_lookup_runs_on_open_and_switch_not_every_frame() {
     use std::sync::atomic::Ordering::SeqCst;
     let (mut h, c) = harness(|app| {
-        app.share_lookup = counted_lookup;
+        app.share_lookup = Box::new(counted_lookup);
         app.open_bytes("a.pdf", Some("/synced/a.pdf".into()), fixture()).unwrap();
         app.open_bytes("b.pdf", Some("/synced/b.pdf".into()), fixture()).unwrap();
     });

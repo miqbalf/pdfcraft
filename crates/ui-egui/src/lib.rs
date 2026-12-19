@@ -135,6 +135,11 @@ use canvas::wheel_pager;
 use canvas::zoom_snap;
 /// Share's routes (`craft-share`), for the desktop app's [`PdfCraftApp::share_lookup`].
 pub use craft_share;
+
+/// [`PdfCraftApp::share_lookup`]: the route Share takes for a file at a path. A closure, so the
+/// desktop app can hold the launcher's session file next to the desktop client's lookup.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ShareLookup = Box<dyn Fn(&std::path::Path) -> craft_share::ShareRoute>;
 use dialogs::appearance;
 pub use dialogs::bookmark_styles_ui;
 use dialogs::comment_props;
@@ -631,11 +636,13 @@ pub struct PdfCraftApp {
     /// Set while a file the host handed over is being opened from the startup inbox: the open
     /// carries it as a tag (its password prompt, its pending open) to the document it adds.
     opening_from_host: bool,
-    /// Finds the Nextcloud account and remote path of a file in a folder the Nextcloud desktop
-    /// client syncs. The desktop app sets [`craft_share::desktop_route`]; until then (tests, the
-    /// web) no file is in a synced folder, so nothing reads the machine's Nextcloud config.
+    /// Where Share goes for a file on this machine. The desktop app sets
+    /// [`craft_share::desktop_route`] (a folder the Nextcloud desktop client syncs) and, for the
+    /// working copy of a file the udinCraft launcher opened, [`craft_share::live_route`] of its
+    /// session file in front of it; until then (tests, the web) no file is shared, so nothing reads
+    /// the machine's Nextcloud config.
     #[cfg(not(target_arch = "wasm32"))]
-    pub share_lookup: fn(&std::path::Path) -> craft_share::ShareRoute,
+    pub share_lookup: ShareLookup,
     /// [`Self::share_lookup`]'s answer per document, for the path it was asked about: asked again
     /// only when a document is opened, saved under another path or switched to, never every frame.
     #[cfg(not(target_arch = "wasm32"))]
