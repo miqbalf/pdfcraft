@@ -16,15 +16,16 @@
 //! (`apps/pdfcraft-web/src/live_link.rs`); an app does not depend on another app's crate.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use craft_collab::Hub;
 use pdfcraft_engine::{DocId, Edit};
 use pdfcraft_live::desktop::{self, Desk, DeskEvent, DeskStatus, DesktopHub, Monotonic, Runtime, SessionError, SessionFile};
 use pdfcraft_live::{CONTENT_IN_PO_TEXT, Gate, NOT_SHARED_TEXT, PdfLive, PdfPos, Peer, Presence, Tomb};
-use pdfcraft_ui_egui::PdfCraftApp;
+use pdfcraft_ui_egui::craft_share::{self, ShareRoute};
 use pdfcraft_ui_egui::live_view::{CommandClass, LiveGate, LiveHere, LiveLine, LiveLink, LiveNotice, LivePeer, LiveStepLine, LiveTick};
+use pdfcraft_ui_egui::{PdfCraftApp, ShareLookup};
 use serde_json::{Value, json};
 
 /// The window's live session. Fields drop in order: the session, then the runtime its links
@@ -83,6 +84,9 @@ pub fn open(app: &mut PdfCraftApp, session: &str, files: &mut Vec<String>) {
         return;
     }
     let working = files.remove(0);
+    // Share for the working copy opens its file on Nextcloud, live or not.
+    let other = std::mem::replace(&mut app.share_lookup, Box::new(|_| ShareRoute::None));
+    app.share_lookup = share_lookup(&working, session, other);
     let name = Path::new(&working).file_name().map_or_else(|| working.clone(), |n| n.to_string_lossy().into_owned());
     let bytes = match std::fs::read(&working) {
         Ok(b) => b,
@@ -119,6 +123,22 @@ pub fn open(app: &mut PdfCraftApp, session: &str, files: &mut Vec<String>) {
             app.notify(not_shared_line(&why));
         }
     }
+}
+
+/// Share's lookup with the launcher's working copy in front of `other`: the copy at `working`
+/// shares the Nextcloud file the session file names ([`craft_share::live_route`]); any other path,
+/// or a session that names no usable file, goes to `other` (the desktop client's lookup).
+pub fn share_lookup(working: &str, session: &Path, other: ShareLookup) -> ShareLookup {
+    let working = PathBuf::from(working);
+    let session = session.to_path_buf();
+    Box::new(move |path| {
+        if path == working
+            && let Some(route) = craft_share::live_route(&session)
+        {
+            return route;
+        }
+        other(path)
+    })
 }
 
 /// Opens the working copy for one person after the fallback signal, and says why.
@@ -419,8 +439,6 @@ impl<H: Hub + 'static> LiveLink for DesktopLive<H> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use pdfcraft_engine::Session;
 
     use super::*;
@@ -638,5 +656,61 @@ mod tests {
         assert!(!room.dirty(), "the saver stored it");
         assert!(room.app.apply_edit(note("two")));
         assert!(room.dirty(), "a newer edit is not saved yet");
+    }
+
+    /// The session file `setup` wrote, with the Nextcloud file the launcher opened.
+    fn name_the_file(session: &str, file_id: u64, path: &str) {
+        let mut v: Value = serde_json::from_slice(&std::fs::read(session).unwrap()).unwrap();
+        v["fileId"] = json!(file_id);
+        v["path"] = json!(path);
+        std::fs::write(session, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    /// A Nextcloud desktop client syncing `/synced/`, as `craft_share::desktop_route` would see it.
+    fn synced(path: &Path) -> ShareRoute {
+        match path.strip_prefix("/synced") {
+            Ok(rest) => ShareRoute::NextcloudDesktop {
+                server: "https://cloud.example.test".into(),
+                user: "alice".into(),
+                remote_path: format!("/{}", rest.to_string_lossy()),
+            },
+            Err(_) => ShareRoute::None,
+        }
+    }
+
+    /// Share for the launcher's working copy opens that file's sharing on its Nextcloud, whether
+    /// the session started or fell back to one person; another document keeps the desktop lookup.
+    #[test]
+    fn share_opens_the_launchers_file_on_its_nextcloud() {
+        for (name, sha) in [("share-live", None), ("share-one", Some([7; 32]))] {
+            let (dir, session, file) = setup(name, 1, sha);
+            name_the_file(&session, 42, "/Reports/Doc.pdf");
+            let mut app = PdfCraftApp::new();
+            app.share_lookup = Box::new(synced);
+            open(&mut app, &session, &mut vec![file.clone()]);
+            app.share_active();
+            let expected = craft_share::file_sharing_url("http://127.0.0.1:9", 42, "/Reports/Doc.pdf");
+            assert_eq!(app.last_opened_url.as_deref(), Some(expected.as_str()), "{name}");
+            app.live_link = None;
+            app.open_bytes("q3.pdf", Some("/synced/q3.pdf".into()), FORM.to_vec()).unwrap();
+            app.share_active();
+            let expected = craft_share::sharing_url("https://cloud.example.test", "/q3.pdf");
+            assert_eq!(app.last_opened_url.as_deref(), Some(expected.as_str()), "{name}: another document");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A session that names no file leaves the working copy to the desktop lookup: outside a
+    /// synced folder, "No Nextcloud connected", as before.
+    #[test]
+    fn a_session_without_a_file_shares_the_working_copy_as_before() {
+        let (dir, session, file) = setup("share-none", 1, Some([7; 32]));
+        let mut app = PdfCraftApp::new();
+        app.share_lookup = Box::new(synced);
+        open(&mut app, &session, &mut vec![file.clone()]);
+        app.share_active();
+        assert_eq!(app.last_opened_url, None);
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some(craft_share::NO_NEXTCLOUD));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

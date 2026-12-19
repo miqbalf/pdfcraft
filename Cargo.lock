@@ -1850,9 +1850,10 @@ dependencies = [
 [[package]]
 name = "craft-share"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/craft-libs?rev=f5a8116c2885800051c06ebb8d466331fa210583#f5a8116c2885800051c06ebb8d466331fa210583"
+source = "git+https://github.com/miqbalf/craft-libs?rev=e79bf99bc0286b36e745d57aef6d2fbe21806380#e79bf99bc0286b36e745d57aef6d2fbe21806380"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1946,7 +1947,7 @@ dependencies = [
 [[package]]
 name = "craft-web-host"
 version = "0.1.0"
-source = "git+https://github.com/miqbalf/craft-libs?rev=f5a8116c2885800051c06ebb8d466331fa210583#f5a8116c2885800051c06ebb8d466331fa210583"
+source = "git+https://github.com/miqbalf/craft-libs?rev=e79bf99bc0286b36e745d57aef6d2fbe21806380#e79bf99bc0286b36e745d57aef6d2fbe21806380"
 dependencies = [
  "serde_json",
  "wasm-bindgen",
