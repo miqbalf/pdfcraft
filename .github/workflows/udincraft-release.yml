@@ -7,7 +7,7 @@
 # publish: true, on main only, also tags udincraft-v<version>-<YYYYMMDD> and creates the GitHub
 # Release with SHA256SUMS.txt.
 #
-# Nightly dry run (schedule, cron 20 2 * * * UTC on main): only the Linux and Windows builds run, to find
+# Weekly dry run (schedule, cron 20 2 * * 4 UTC on main; daily until 2026-12-31, GitHub paused the fork): only the Linux and Windows builds run, to find
 # release-only breakage before release day. macOS (slots kept for real releases), the notes and
 # publish jobs are skipped, so nothing is published; inputs are empty on schedule, so the
 # workflow_dispatch defaults are repeated as `inputs.x || '<default>'`. Replaces the schedule of
@@ -24,7 +24,7 @@ on:
     branches: [ci/fork-release]
     paths: [.github/workflows/udincraft-release.yml]
   schedule:
-    - cron: "20 2 * * *"
+    - cron: "20 2 * * 4"
   workflow_dispatch:
     inputs:
       publish:
